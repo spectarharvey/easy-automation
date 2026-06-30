@@ -1,0 +1,42 @@
+name,id,sender,category,content
+Salon billing,1007605758604940000,SVSaln,Service Implicit,Thank You for your Services. Invoice link {#var#} For Feedback {#var#} From {#var#} Shivsofts
+Service Reminder 2,1207166756119800000,SVSaln,Service Implicit,Dear {#var#} We remind to you. your service is Due.plz book your appointment and enjoy your service from {#var#}.ShivSof.
+wallet sms 4,1207168499310220000,SVSaln,Service Implicit,"Hey, Your wallet is credited with INR {#var#}. Invoice link {#var#} From {#var#}.Shivsof"
+otp for salon,1007916472602340000,603314,Marketing,{#numeric#} is your OTP. shivsofts
+Membership Renewal,1007323943406580000,SVGymm,Service Implicit,"Hi {#var#}, your membership ends on {#var#}. Please renew at our front desk or call {#var#} {#var#}.shivsofts"
+car inquiry follow up,1007471316737800000,CARSOF,Explicit,"Dear customer Following Up on Your InquiryThank you for reaching out! We wanted to follow up on your recent inquiry.If you need any more details or assistance, feel free to let us know – we’re here to help! {#var#} shivsofts"
+pet inquiry followup,1007190332818610000,PETSOF,Service Explicit,Dear {#var#}Just following up on your recent inquiry! Let us know if you need any more details or if there’s anything else we can assist you with. We’re here to help!{#var#}. shivsofts
+clinic 3,1207169725224370000,SknSof,Service Implicit,Thank you {#var#} your appointment is booked for {#var#}. From {#var#}.Shivsofts
+Clinic 1,1207169725008190000,SknSof,Service Implicit,"Dear {#var#}, Thank you for your inquiry. It is a pleasure to respond to your inquiry about our services.Team {#var#}.Shivsofts"
+GYM BILL,1007429436264010000,SVGymm,Transactional,"Dear {#var#}, Thanks for joining {#var#} Below is the URL for the invoice: {#var#} Shivsofts"
+gym membership active,1007008830788230000,SVGymm,Service Implicit,"Hi {#var#}, welcome to {#var#} Your membership is now active. Download bill here:{#var#} Shivsofts"
+Car Appointment Cancellation,1007877623860250000,CARSOF,Transactional,"Dear customerYour appointment for {#var#} has been successfully canceled. If you need to reschedule, just let us know!from {#var#} shivsofts"
+Car Appointment Reschedule,1007206745078680000,CARSOF,Service Implicit,Dear customerYour appointment has been successfully rescheduled to {#var#}. Looking forward to seeing you then!from {#var#} shivsofts
+otp for salon,1007916472602340000,603314,Promotional,{#numeric#} is your OTP. shivsofts
+Birthday sms,1207169702180800000,SVGymm,Service Implicit,Dear {#var#}. Happy Birthday! May you have a special day filled with joy and a year filled with bliss. From {#var#}.Shivsofts
+Birthday sms,1207169605544330000,SknSof,Service Implicit,"Dear {#var#}, On the occasion of your birthday, We wish you prosperity, good health, and all the happiness that the room in your heart can hold. Happy birthday.Shivsofts"
+Car billing,1007733239088400000,CARSOF,Transactional,"Dear {#alphanumeric#}, your car detailing bill of Rs.{#alphanumeric#} has been generated. Thank you for choosing our service.{#alphanumeric#}.Shivsofts"
+Gym pending payment,1007400103497420000,SVGymm,Transactional,"Dear {#alphanumeric#}, your pending payment of Rs.{#alphanumeric#} is due. Please pay at reception to continue enjoying our services. - {#alphanumeric#}. Shivsofts"
+Gym inquiry,1007993512153280000,SVGymm,Transactional,"Hi {#alphanumeric#}, thanks for your inquiry. Our team is ready to assist you. Contact us at {#alphanumeric#}.Shivsofts"
+Pt bill renewal,1007352022304730000,SVGymm,Transactional,"Hi {#alphanumeric#}, your personal training membership is due for renewal. Connect with us at {#alphanumeric#}. Shivsoft"
+Car pending payment,1007070014934900000,CARSOF,Transactional,Your car service bill of Rs. {#alphanumeric#} is still due. Please make the payment at the reception at your earliest convenience.Shivsofts
+Car inquiry,1007802001478290000,CARSOF,Transactional,"Dear {#alphanumeric#}, thank you for your inquiry about car detailing. Please contact us at {#numeric#} for assistance. Regards from {#alphanumeric#} Shivsofts."
+Pet vaccination due,1007770085727710000,PETSOF,Transactional,"Dear {#alphanumeric#}, your pet’s vaccination is due. Please visit our clinic or contact {#numeric#}. Regards, {#numeric#}. Shivsofts."
+Pet pending payment,1007382006713740000,PETSOF,Transactional,"Dear {#alphanumeric#}, your pending payment of Rs.{#numeric#} for pet services is due. Please pay at reception. {#alphanumeric#}.Shivsofts"
+Pet billing,1007165167775670000,PETSOF,Transactional,"Dear {#alphanumeric#}, your pet service bill of Rs.{#alphanumeric#} has been generated. Thank you for choosing us. {#alphanumeric#}. Shivsofts."
+Reward points,1007680246781850000,SVSaln,Transactional,"Dear {#alphanumeric#}, you’ve earned {#alphanumeric#} reward points at {#alphanumeric#}. Your total reward balance is {#alphanumeric#}. – Shivsofts"
+salon appointment confirmation,1007576473219370000,SVSaln,Transactional,"Dear {#var#}, your appointment is confirmed for {#var#} at {#var#}. For any changes, please contact us at {#var#}.– Shivsofts"
+pet service reminder,1007468331803970000,PETSOF,Transactional,"Dear {#alphanumeric#}, thank you for visiting {#alphanumeric#}. Please share your feedback at {#url#}.– Shivsofts"
+car job card,1007685162394150000,CARSOF,Transactional,Hi {#alphanumeric#}! Your vehicle {#alphanumeric#} has been received at our workshop. Job card {#alphanumeric#} is now in process.plz call {#numeric#}. Shivsofts
+billing sms for skin,1007097020794420000,SknSof,Transactional,Hi {#alphanumeric#}! Your payment has been successfully received. Thank you for choosing us.call {#numeric#}.Shivsofts
+ anniversary,1007699863251310000,603314,Marketing,"Happy Anniversary! May your special day be as wonderful as your bond and your life together always shine with happiness. From {#alphanumeric#}, Shivsofts"
+salon closed,1007954420743570000,SVSaln,Transactional,"Dear Customer, our salon is closed today due to {#alphanumeric#}. We will resume services soon. – Shivsofts"
+pet service reminder,1007468331803970000,PETSOF,Transactional,"Hi,Just a reminder that {#alphanumeric#} is due for a vaccination/checkup soon. Book your visit through our system anytime.{#alphanumeric#}. Shivsofts"
+Job card,1007380318254280000,CARSOF,Transactional,"Dear Customer, Your Job Card {#numeric#}For you vehicle {#alphanumeric#} is created. Please review JC details in below link {#url#} Shivsofts"
+Car pkg redeem,1007326499289280000,CARSOF,Transactional,Dear Customer your package {#alphanumeric#} has been successfully redeemed Service used {#numeric#} Remaining benefits {#alphanumeric#} From {#alphanumeric#} Shivsofts
+wallet recharge,1007957605589580000,SVSaln,Transactional,"Dear Customer, your wallet is recharged with Rs {#numeric#} at {#alphanumeric#}. Current balance is Rs {#numeric#}.Shivsofts"
+Job card status,1007720026943290000,CARSOF,Transactional,"Dear Customer, Your Job Card {#numeric#} status is updated to Work in Progress. From {#alphanumeric#}. Shivsofts"
+Job card complete,1007622766352970000,CARSOF,Transactional,"Dear Customer, Your Job Card {#numeric#} is Completed Car is Ready For Pickup.Thank you for choosing {#alphanumeric#} We appreciate your trust in us.Shivsofts"
+wallet redeem,1007569900073970000,603314,Marketing,"Dear Customer, Rs {#alphanumeric#} has been redeemed at {#alphanumeric#}. Your available balance is Rs {#alphanumeric#}.Shivsofts"
+Pkg expire,1007667074216580000,603314,Marketing,"Dear Customer, your package {#alphanumeric#} expires on {#numeric#}. Hurry! Redeem at {#alphanumeric#}. Shivsofts."
+Pkg redeem,1007672214871910000,603314,Marketing,"Dear Customer, Your package {#alphanumeric#} has been successfully redeemed. Service used: {#alphanumeric#}, Remaining benefits: {#alphanumeric#}. From {#alphanumeric#}. Shivsofts"

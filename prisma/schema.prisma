@@ -1,0 +1,481 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "mysql"
+  url      = env("DATABASE_URL")
+}
+
+model user {
+  id               Int              @id @default(autoincrement())
+  name             String
+  email            String           @unique
+  phone            String?
+  password         String
+  role             Role             @default(EMPLOYEE)
+  tenant_id        Int?
+  created_by_id    Int?
+  created_at       DateTime         @default(now())
+  updated_at       DateTime         @default(now()) @updatedAt
+  login_activities login_activity[]
+  created_by       user?            @relation("UserCreator", fields: [created_by_id], references: [id])
+  created_users    user[]           @relation("UserCreator")
+  tenant           tenant?          @relation(fields: [tenant_id], references: [id])
+
+  @@index([created_by_id], map: "user_created_by_id_fkey")
+  @@index([tenant_id], map: "user_tenant_id_fkey")
+}
+
+model tenant {
+  id                 Int                 @id @default(autoincrement())
+  business_name      String
+  business_type      String?
+  business_phone     String?
+  db_host            String
+  db_user            String
+  db_password        String
+  db_name            String
+  db_port            String?
+  meta_token         String?             @db.Text
+  waba_id            String?
+  phone_number_id    String?
+  app_id               String?
+  app_secret           String?
+  brevo_api_key       String?  
+  brevo_sender_email  String?
+  brevo_sender_name   String?
+  created_at         DateTime            @default(now())
+  updated_at         DateTime            @default(now()) @updatedAt
+  website_link       String?
+  automation_logs    automation_log[]
+  automation_rules   automation_rule[]
+  users              user[]
+  whatsapp_templates whatsapp_template[]
+  supports_message_status Boolean  @default(false)
+
+
+  sms_templates         sms_template[]
+
+  use_aoc          Int?    @default(0) // or Boolean @default(false) depending on your DB
+  aoc_api_key      String? @db.Text
+  aoc_phone_number String? @db.VarChar(255)
+
+  // --- KALEYRA SMS SETTINGS ---
+  kaleyra_sid        String?
+  kaleyra_api_key    String?   @db.Text
+  kaleyra_sender_id  String?   // The 6-character DLT Header (e.g., "EASYAT")
+  use_global_sms     Boolean   @default(true) // If true, use SaaS master API key
+
+  // Add these to your existing tenant model
+  wa_unofficial_status  String?  @default("UNLINKED") // UNLINKED, QR_READY, CONNECTED
+  wa_unofficial_number  String?  // To store the phone number they scanned with
+  wa_session_data       String?  @db.Text // Storing the auth keys so they stay logged in
+}
+
+model automation_rule {
+  id            Int              @id @default(autoincrement())
+  tenant_id     Int
+  event_type    String
+  channel       String?          @default("WhatsApp")  // 👈 ADD THIS LINE HERE
+  template_name String?
+  email_template_name String?  // The new Email template name
+  sms_template_name   String?          // 🟢 ADD THIS EXACT LINE
+  delay_value   Int              @default(0)
+  delay_unit    String           @default("Minutes")
+  delay_type    String           @default("After")    // 🟢 NEWLY ADDED FIELD
+  scheduled_time String?         @db.VarChar(10)      // 🟢 NEW: Exact Time Trigger (HH:MM)
+
+  is_active     Boolean          @default(true)
+  created_at    DateTime         @default(now())
+  updated_at    DateTime         @default(now()) @updatedAt
+  
+  // 🟢 NEW: Audit Trail Fields
+  copied_from_tenant  Int?       // The ID of the client this automation was copied from
+  copied_at           DateTime?  // When it was pasted/cloned
+
+  logs          automation_log[]
+  tenant        tenant           @relation(fields: [tenant_id], references: [id])
+
+  @@index([tenant_id], map: "automation_rule_tenant_id_fkey")
+}
+
+model automation_log {
+  id          Int              @id @default(autoincrement())
+  tenant_id   Int
+  rule_id     Int?
+  external_id String
+  status      String
+  created_at  DateTime         @default(now())
+  updated_at  DateTime         @default(now()) @updatedAt
+  rule        automation_rule? @relation(fields: [rule_id], references: [id])
+  tenant      tenant           @relation(fields: [tenant_id], references: [id])
+  event_id    Int?
+  event       events?          @relation(fields: [event_id], references: [event_id])
+
+  @@index([rule_id], map: "automation_log_rule_id_fkey")
+  @@index([tenant_id], map: "automation_log_tenant_id_fkey")
+  @@index([event_id], map: "automation_log_event_id_fkey")
+  @@index([tenant_id, status, created_at(sort: Desc)])
+}
+
+model client {
+  id         Int               @id @default(autoincrement())
+  name       String?           @db.VarChar(111)
+  business_type String?           @db.VarChar(111)
+  cont       String?           @db.VarChar(111)
+  email      String?           @db.VarChar(111)
+  active     Int?              @default(0)
+  branch_id  Int               @default(1)
+  doj        DateTime          @default(now()) @db.Timestamp(0)
+  whatsapp_active  Boolean  @default(false)
+  unofficial_wa_active Boolean         @default(false) // 🟢 ADD THIS LINE
+  email_active     Boolean  @default(false)
+  sms_active       Boolean  @default(false)
+  
+  // 🟢 NEW: Official WhatsApp Tracking
+  last_official_error    String?   @db.Text
+  last_official_error_at DateTime?
+  last_official_sent_at  DateTime?
+  official_platform      String?   // "AOC" or "META"
+  updated_at DateTime          @default(now()) @updatedAt
+  branches   client_branches[]
+  wa_activation_logs wa_activation_log[]
+}
+
+model login_activity {
+  id         Int      @id @default(autoincrement())
+  user_id    Int
+  ip         String
+  device     String
+  date_time  DateTime @default(now())
+  updated_at DateTime @default(now()) @updatedAt
+  user       user     @relation(fields: [user_id], references: [id])
+
+  @@index([user_id], map: "login_activity_user_id_fkey")
+}
+
+model system_template {
+  id              Int      @id @default(autoincrement())
+  name            String
+  label           String
+  category        String
+  industry        String
+  components      Json
+  mappings        Json?
+  total_variables Int      @default(0)
+  created_at      DateTime @default(now())
+
+  @@map("system_template")
+}
+
+model whatsapp_template {
+  id              Int      @id @default(autoincrement())
+  tenant_id       Int
+  name            String
+  status          String
+  category        String
+  language        String
+  components      Json
+  total_variables Int      @default(0)
+  updated_at      DateTime @updatedAt
+  is_mapped       Int      @default(0)
+  mappings        Json?
+  tenant          tenant   @relation(fields: [tenant_id], references: [id], onDelete: Cascade)
+
+  // 🟢 AUDIT TRAIL
+  copied_from_id     Int?
+  copied_from_tenant Int?
+  copied_at          DateTime? @default(now())
+
+  @@unique([tenant_id, name])
+}
+
+model email_template {
+  id             Int      @id @default(autoincrement())
+  tenant_id      Int
+  template_id    Int      // Brevo's numeric Template ID
+  name           String   // Brevo Template Name
+  subject        String?
+  html_content  String?  @db.Text
+  variables      String?  @db.Text // JSON array of detected {{params.xyz}}
+  mappings       String?  @db.Text // JSON mapping of CRM vars to Brevo vars
+  is_active      Int      @default(0) 
+  is_mapped      Int      @default(0)
+  created_at     DateTime @default(now())
+  updated_at     DateTime @updatedAt
+
+  // 🟢 AUDIT TRAIL
+  copied_from_id     Int?
+  copied_from_tenant Int?
+  copied_at          DateTime? @default(now())
+}
+
+model events {
+  event_id      Int       @id @default(autoincrement())
+  client_id     Int
+  branch_id     Int
+  event_type    String    @db.VarChar(250)
+  business_type String    @db.VarChar(250)
+  business_name String    @db.VarChar(250)
+  crm_link      String    @db.VarChar(500)
+  message_id     String?  @db.VarChar(255)
+  data          String    @db.Text
+  wamid         String?   @unique @db.VarChar(255)
+  wa_status     String?   @db.VarChar(50)
+  status_at     DateTime?
+  status        String    @db.VarChar(150)
+  created_at    DateTime  @default(now()) @db.Timestamp(0)
+  updated_at    DateTime  @updatedAt @db.Timestamp(0)
+  automation_logs automation_log[]
+  channel       String?   @default("whatsapp") @db.VarChar(50)
+  // values: "whatsapp", "unofficial_wa", "email", "sms"
+  sent_content  String?   @db.Text  // store the exact rendered message here
+  payload       String?   @db.Text
+
+  @@index([client_id, status, created_at(sort: Desc)])
+}
+
+enum Role {
+  ADMIN
+  EMPLOYEE
+  EASY_TEAM
+  CUSTOMER
+  VIEWER
+}
+
+model client_branches {
+  id            Int      @id @default(autoincrement()) 
+  client_id     Int      // Foreign Key to your existing Client table
+  token         String   @unique @default(uuid())
+  business_type String?
+  branch_id     String?  // The ID from the external software
+  website_url   String?  // The software base URL
+  business_name  String?  // Per-branch override for customer-facing messages
+  business_phone String?  // Per-branch override for customer-facing messages
+  created_at    DateTime @default(now())
+  updated_at    DateTime @updatedAt
+
+  // Relationship back to the Client table
+  client        client   @relation(fields: [client_id], references: [id], onDelete: Cascade)
+
+  @@index([token])
+  @@index([client_id])
+}
+
+model campaign_group {
+  id          Int      @id @default(autoincrement())
+  tenant_id   Int
+  name        String
+  members     String   @db.Text  // Stored as stringified JSON
+  created_at  DateTime @default(now())
+  updated_at  DateTime @updatedAt
+}
+
+model campaign_log {
+  id              Int      @id @default(autoincrement())
+  tenant_id       Int
+  group_name      String
+  template_name   String
+  recipient_name  String?
+  recipient_phone String
+  status          String   @db.Text
+  external_id     String?    // 🟢 NEW — stores the Meta wamid for delivery tracking
+  created_at      DateTime @default(now())
+
+  @@index([tenant_id])
+  @@index([external_id])    // 🟢 NEW — speeds up webhook lookups
+}
+
+model recommended_email_template {
+  id           Int      @id @default(autoincrement())
+  name         String   @unique
+  subject      String
+  html_content String   @db.Text
+  variables    String   @default("[]")
+  mappings     String?
+  created_at   DateTime @default(now())
+  updated_at   DateTime @updatedAt
+}
+
+model wa_activation_log {
+  id              Int      @id @default(autoincrement())
+  client_id       Int
+  phone_number_id String
+  meta_token      String   @db.Text
+  created_at      DateTime @default(now())
+
+  // Links this log back to the specific client
+  client          client   @relation(fields: [client_id], references: [id], onDelete: Cascade)
+}
+
+// 🟢 Logs every successful (re)connection of a WhatsApp session.
+// Used to surface clients whose UNOFFICIAL session keeps dropping & reconnecting.
+// One row is written each time the engine reports status = CONNECTED.
+model wa_connection_event {
+  id         Int      @id @default(autoincrement())
+  tenant_id  Int      // = client.id (client and tenant share the same id)
+  number     String?  @db.VarChar(255) // the linked WhatsApp number, if known
+  channel    String   @default("unofficial") @db.VarChar(50) // "unofficial" | "official"
+  created_at DateTime @default(now())
+
+  @@index([tenant_id, created_at])
+  @@index([channel, created_at])
+}
+
+model sms_template {
+  id          Int      @id @default(autoincrement())
+  tenant_id   Int
+  template_id String   // Kaleyra's internal template ID
+  dlt_id      String?  // The 19-digit TRAI approval ID
+  name        String
+  content     String   @db.Text
+  status      String   @default("PENDING")
+  mappings    String?  @db.Text // Stores the JSON string of variables
+  is_mapped   Int      @default(0)
+  
+  created_at  DateTime @default(now())
+  updated_at  DateTime @updatedAt
+
+  // 🟢 AUDIT TRAIL
+  copied_from_id     Int?
+  copied_from_tenant Int?
+  copied_at          DateTime? @default(now())
+
+  // Assuming you have a relation to the tenant/client table
+  tenant      tenant   @relation(fields: [tenant_id], references: [id], onDelete: Cascade)
+}
+
+model master_sms_template {
+  id              Int      @id @default(autoincrement())
+  name            String   @unique
+  content         String   @db.Text
+  category        String?  // e.g., "Appointments", "Billing", "Marketing"
+  variables       String?  @default("[]") // Keep track of how many {#var#} it uses
+  sender_id       String?  // e.g., "SVSaln", "SVGymm"
+  dlt_id          String?  // e.g., "1.00760575860494e+18"
+  created_at      DateTime @default(now())
+  updated_at      DateTime @updatedAt
+}
+
+model system_settings {
+  id          Int      @id @default(autoincrement())
+  key_name    String   @unique // e.g., "GLOBAL_KALEYRA_API_KEY", "GLOBAL_KALEYRA_SID"
+  key_value   String   @db.Text
+  description String?
+  updated_at  DateTime @default(now()) @updatedAt
+}
+
+model wa_chat {
+  id          Int          @id @default(autoincrement())
+  tenant_id   Int
+  phone       String       // The customer's phone number
+  name        String?      // Contact name
+  unread      Int          @default(0)
+  updated_at  DateTime     @updatedAt
+  messages    wa_message[]
+}
+
+model wa_message {
+  id          Int      @id @default(autoincrement())
+  chat_id     Int
+  text        String   @db.Text
+  sender      String   // "me" or "client"
+  status      String   @default("sent") // "sent", "delivered", "read"
+  created_at  DateTime @default(now())
+  chat        wa_chat  @relation(fields: [chat_id], references: [id], onDelete: Cascade)
+}
+
+// schema.prisma
+
+model WhatsAppContact {
+  id          Int               @id @default(autoincrement())
+  tenantId    Int               // Links to your user/tenant
+  name        String?           @default("Unknown Contact")
+  phone       String
+  channel     String            // "official" or "unofficial"
+  unread      Int               @default(0)
+  updatedAt   DateTime          @updatedAt
+  messages    WhatsAppMessage[]
+  
+  @@unique([tenantId, phone, channel]) // Prevent duplicate threads
+}
+
+model WhatsAppMessage {
+  id           Int              @id @default(autoincrement())
+  contactId    Int
+  tenantId     Int
+  text         String
+  sender       String           // "me" or "them"
+  status       String           @default("queued") // queued, sent, delivered, read, failed
+  channel      String           // "official" or "unofficial"
+  wamid        String?          @unique // WhatsApp Message ID (from Meta)
+  error        String?
+  errorCode    String?
+  template     String?          // If a template was used
+  createdAt    DateTime         @default(now())
+  updatedAt    DateTime?         @updatedAt   
+   mediaType  String?
+  mediaData  String?   @db.Text  // base64 can be large
+  mediaName  String?
+  mediaMime  String?
+
+  contact      WhatsAppContact  @relation(fields: [contactId], references: [id], onDelete: Cascade)
+  
+  @@index([tenantId, status, createdAt(sort: Desc)])
+}
+model system_variables {
+  id          Int      @id @default(autoincrement())
+  master_key  String   @unique                  // e.g., "invoice_link"
+  label       String                            // e.g., "Invoice PDF Link"
+  industries  String   @default("[\"All\"]")   // 🟢 ADD: JSON array — ["Gym"] or ["Gym","Salon"] or ["All"]
+
+  category    String                            // e.g., "Billing / Invoice"
+  aliases     String   @default("[]")           // JSON Array: '["inv_link", "bill_link", "receipt"]'
+  default_val String?                           // e.g., "Customer"
+  is_active   Boolean  @default(true)
+  created_at  DateTime @default(now())
+  updated_at  DateTime @updatedAt
+}
+
+model master_events {
+  id          Int      @id @default(autoincrement())
+  event_key   String   @unique                  // e.g., "new_bill"
+  event_label String                            // e.g., "New Bill"
+  is_active   Boolean  @default(true)
+  created_at  DateTime @default(now())
+  updated_at  DateTime @updatedAt
+}
+model industry_standard_rule {
+  id            Int      @id @default(autoincrement())
+  industry      String   // e.g., "Gym", "Salon", "Pet Clinic", "Aesthetic Clinic", "Car Spa"
+  client_id     Int?     // To keep track of the source client ID
+  event_type    String
+  channel       String?  @default("WhatsApp")
+  template_name String?
+  delay_value   Int      @default(0)
+  delay_unit    String   @default("Minutes")
+  delay_type    String   @default("After")
+  is_active     Boolean  @default(true)
+  mappings      Json?    // Standard variable mappings for this template
+  created_at    DateTime @default(now())
+  updated_at    DateTime @default(now()) @updatedAt
+  scheduled_time  String?
+
+}
+
+model industry_variables {
+  id          Int      @id @default(autoincrement())
+  master_key  String                              // e.g. "customer_name"
+  label       String
+  category    String   @default("Auto-Discovered")
+  industry    String                              // REQUIRED: Gym, Salon, Pet Clinic, Aesthetic Clinic, Car Detailing
+  aliases     String   @default("[]")
+  default_val String?
+  is_active   Boolean  @default(true)
+  created_at  DateTime @default(now())
+  updated_at  DateTime @updatedAt
+
+  @@unique([master_key, industry])
+  @@index([industry])
+}
