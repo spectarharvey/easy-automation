@@ -1,8 +1,8 @@
 "use client";
 
-import { useEffect, useState, useMemo } from "react";
+import { useEffect, useState, useMemo, useRef } from "react";
 import { checkWriteAccess } from "../../actions/auth";
-import { getAllClients, createClient, toggleClientChannel, updateClientInfo, getClientBusinessTypes, getRepeatedUwaConnections } from "../../actions/client";
+import { getAllClients, createClient, toggleClientChannel, updateClientInfo, getClientBusinessTypes, getRepeatedUwaConnections, getWellzoneIds, setWellzoneId } from "../../actions/client";
 import { getAllMessageLogs } from "../../actions/whatsapp-actions";
 import { requestWhatsAppCode, verifyWhatsAppCode, registerWhatsAppNumber } from "../../actions/meta-verify";
 import {
@@ -413,6 +413,17 @@ export default function ClientManagement() {
   const [showFlakyUwa, setShowFlakyUwa] = useState(false);
   const [flakyUwaClients, setFlakyUwaClients] = useState<any[]>([]);
 
+  // 🟢 Wellzone ID — inline-editable per client (saved on the tenant row).
+  const [wellzone, setWellzone] = useState<Record<number, string>>({});
+  const wellzoneSaved = useRef<Record<number, string>>({});
+  const saveWellzone = async (id: number, value: string) => {
+    const v = value.trim();
+    if ((wellzoneSaved.current[id] || "") === v) return; // no change → skip
+    const r = await setWellzoneId(id, v);
+    if (r?.success) { wellzoneSaved.current[id] = v; toast.success("Wellzone ID saved"); }
+    else toast.error(r?.error || "Failed to save Wellzone ID");
+  };
+
   const filterOptions = [
     { label: "All Clients", value: "ALL" },
     { label: "Defaulter Users for Official Whatsapp", value: "DEFAULTERS" },
@@ -439,12 +450,15 @@ export default function ClientManagement() {
   async function fetchData() {
     setLoading(true);
     try {
-      const [clientsResult, logsResult, bizTypes, flakyResult] = await Promise.all([
+      const [clientsResult, logsResult, bizTypes, flakyResult, wellzoneMap] = await Promise.all([
         getAllClients(),
         getAllMessageLogs(),
         getClientBusinessTypes(),
         getRepeatedUwaConnections(FLAKY_UWA_HOURS),
+        getWellzoneIds(),
       ]);
+      setWellzone(wellzoneMap || {});
+      wellzoneSaved.current = { ...(wellzoneMap || {}) };
       if (clientsResult.success) {
         setClients(clientsResult.clients || []);
         setFilteredClients(clientsResult.clients || []);
@@ -837,7 +851,7 @@ export default function ClientManagement() {
         <div className="modal-overlay z-[100]" onClick={() => setIsModalOpen(false)}>
           <div className="modal-content" onClick={e => e.stopPropagation()}>
             <button onClick={() => setIsModalOpen(false)} className="modal-close"><X size={20} /></button>
-            <h2 className="modal-title">Add New Client</h2>
+            {/* <h2 className="modal-title">Add New Client</h2> */}
             <form onSubmit={handleAddClient} className="modal-form">
               <div className="form-group"><input name="name" required placeholder="Full Name" className="form-input" /></div>
               <div className="form-group"><input name="email" type="email" required placeholder="Email Address" className="form-input" /></div>
@@ -910,7 +924,7 @@ export default function ClientManagement() {
               <button onClick={() => setShowEventLogs(!showEventLogs)} className="flex items-center justify-center gap-2 bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-300 font-bold text-[12px] py-1.5 px-3 rounded transition-colors whitespace-nowrap"><FileText size={14} /> {showEventLogs ? "Close Event Logs" : "Open Event Logs"}</button>
               {/* 🟢 NEW: Flaky U-WA — clients reconnected >1 time in last 48h */}
               <button onClick={() => setShowFlakyUwa(!showFlakyUwa)} title="Clients whose unofficial WhatsApp connected more than once in the last 48 hours (session keeps dropping & reconnecting)" className={`flex items-center justify-center gap-2 border font-bold text-[12px] py-1.5 px-3 rounded transition-colors whitespace-nowrap ${flakyUwaClients.length > 0 ? "bg-amber-50 hover:bg-amber-100 text-amber-700 border-amber-300" : "bg-slate-100 hover:bg-slate-200 text-slate-700 border-slate-300"}`}><Repeat size={14} /> Flaky U-WA ({flakyUwaClients.length})</button>
-              {hasWriteAccess && (<button onClick={() => setIsModalOpen(true)} className="btn-new-client whitespace-nowrap"><UserPlus size={16} /> New Client</button>)}
+              {/* {hasWriteAccess && (<button onClick={() => setIsModalOpen(true)} className="btn-new-client whitespace-nowrap"><UserPlus size={16} /> New Client</button>)} */}
             </div>
             {hasWriteAccess && (<button onClick={() => setIsWaModalOpen(true)} className="flex items-center justify-center gap-2 w-full max-w-[390px] bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 font-bold text-[12px] py-1.5 px-3 rounded transition-colors"><ShieldCheck size={14} /> WA Registration</button>)}
           </div>
@@ -1329,14 +1343,14 @@ export default function ClientManagement() {
               <tr>
                 <th className="w-[60px]">ID</th><th>Client</th><th>Link</th>
                 <th>Activity</th><th>Contact</th><th>Joined</th>
-                <th>Channels</th><th>Actions</th>
+                <th>Wellzone ID</th><th>Channels</th><th>Actions</th>
               </tr>
             </thead>
             <tbody>
               {loading ? (
-                <tr><td colSpan={8} className="loading-cell"><Loader2 className="loading-spinner" size={26} /></td></tr>
+                <tr><td colSpan={9} className="loading-cell"><Loader2 className="loading-spinner" size={26} /></td></tr>
               ) : filteredClients.length === 0 ? (
-                <tr><td colSpan={8} className="empty-cell">No clients found matching the filter</td></tr>
+                <tr><td colSpan={9} className="empty-cell">No clients found matching the filter</td></tr>
               ) : filteredClients.map(client => {
                 const clientUrl = client.branches?.[0]?.website_url || client.website_url;
                 const uwaStatus = client.tenant?.wa_unofficial_status;
@@ -1414,6 +1428,19 @@ export default function ClientManagement() {
                     </td>
                     <td className="client-contact">{client.phone ?? client.cont ?? "No phone"}</td>
                     <td className="client-date">{new Date(client.doj).toLocaleDateString()}</td>
+                    <td onClick={e => e.stopPropagation()}>
+                      <input
+                        type="text"
+                        value={wellzone[client.id] ?? ""}
+                        placeholder="—"
+                        disabled={!hasWriteAccess}
+                        onChange={e => setWellzone(prev => ({ ...prev, [client.id]: e.target.value }))}
+                        onBlur={e => saveWellzone(client.id, e.target.value)}
+                        onKeyDown={e => { if (e.key === "Enter") (e.target as HTMLInputElement).blur(); }}
+                        className="w-[110px] border border-slate-200 rounded px-2 py-1 text-[12px] outline-none focus:border-blue-500 disabled:bg-slate-50 disabled:text-slate-400"
+                        title="Wellzone ID — type and press Enter (or click away) to save"
+                      />
+                    </td>
                     <td>
                       {(() => {
                         const canConnect = client.canConnectChannels ?? (client.branches || []).some((b: any) => !!b?.token);

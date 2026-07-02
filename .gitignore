@@ -48,7 +48,21 @@ build.log
 easy-whatsapp-engine/node_modules/
 easy-whatsapp-engine/baileys_auth/
 easy-whatsapp-engine/.wwebjs_cache/
+easy-whatsapp-engine/.wwebjs_auth/
 easy-whatsapp-engine/package-lock.json
+
+# ── WhatsApp session data anywhere (NEVER commit login sessions) ──
+**/baileys_auth/
+**/.wwebjs_auth/
+
+# ── Ad-hoc diagnostic scripts + client-data CSV exports (not source) ──
+/check-time.ts
+/delete.ts
+/diag_templates.ts
+/fix-mappings.ts
+/*.csv
+deploy.log
+mem-*.log
 
 # ── whatsmeow engine: keep source (*.go), DROP session DB + compiled binary ──
 whatsmeow-engine/wmeow_data/

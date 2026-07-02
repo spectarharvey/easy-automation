@@ -1,3 +1,25 @@
+// =============================================================================
+// EASY AUTOMATION — Unofficial WhatsApp Engine (Baileys)  [fresh clean build]
+// -----------------------------------------------------------------------------
+// One Node process serves ALL tenants. Each tenant has ONE live socket keyed by
+// tenant id. HTTP API (same contract the app + worker already call):
+//   POST /api/whatsapp/start        { tenantId }            -> begin linking (QR)
+//   GET  /api/whatsapp/status/:id                           -> { status, qr, number }
+//   POST /api/whatsapp/send         { tenantId, to, message, media? }
+//   POST /api/whatsapp/disconnect   { tenantId }            -> logout + wipe creds
+//   GET  /health                                            -> engine + session count
+//
+// Design goals (why this is stable):
+//   • ONE socket per tenant. A second socket on the same creds makes WhatsApp fire
+//     a 440 "connection replaced" and both fight -> reconnect storm. We supersede.
+//   • Confirm sends with WhatsApp's SERVER_ACK, not just sendMessage() resolving.
+//   • Per-tenant ack registry that survives a socket swap mid-send.
+//   • Exponential backoff reconnect; never auto-reconnect on logout(401)/conflict(440).
+//   • Ghost detection: repeated un-acked sends on a "connected" socket => UNLINKED.
+//   • PROCESS-LEVEL CRASH GUARDS: one tenant's unhandled error must NEVER crash the
+//     process, or every tenant's session would drop at once (mass disconnect).
+// =============================================================================
+
 const express = require('express');
 const cors = require('cors');
 const qrcode = require('qrcode');
@@ -11,158 +33,139 @@ const {
     downloadMediaMessage,
     makeCacheableSignalKeyStore,
     fetchLatestBaileysVersion,
-    Browsers
 } = require('@whiskeysockets/baileys');
+
+// -----------------------------------------------------------------------------
+// CRASH GUARDS — the most important stability fix. If ANY tenant's async work
+// throws without a catch, Node would exit and PM2 would restart the engine,
+// dropping ALL sessions simultaneously. Log and keep running instead.
+// -----------------------------------------------------------------------------
+process.on('uncaughtException', (err) => {
+    console.error('🛑 [uncaughtException] (engine kept alive):', err?.stack || err?.message || err);
+});
+process.on('unhandledRejection', (reason) => {
+    console.error('🛑 [unhandledRejection] (engine kept alive):', reason?.stack || reason?.message || reason);
+});
 
 const app = express();
 app.use(cors());
 app.use(express.json({ limit: '50mb' }));
 
-const activeClients = new Map();
-const sessionData = new Map();
-const initializingLocks = new Map();
-const currentSock = new Map();       // strTenantId -> the socket we consider live (newest)
-const reconnectAttempts = new Map(); // strTenantId -> consecutive reconnect count (for backoff)
-const sendFailCounts = new Map();    // strTenantId -> consecutive send ack-timeouts (ghost detection)
+// -----------------------------------------------------------------------------
+// PER-TENANT STATE
+// -----------------------------------------------------------------------------
+const sockets = new Map();            // tid -> the live socket we consider current
+const sessionData = new Map();        // tid -> { status, qr, number }
+const initLocks = new Map();          // tid -> in-flight wake promise (dedupe)
+const reconnectAttempts = new Map();  // tid -> consecutive reconnects (backoff)
+const sendFailCounts = new Map();     // tid -> consecutive un-acked sends (ghost)
 
 const MAX_RECONNECT_DELAY_MS = 60000;
-// After this many consecutive un-acked sends we treat the session as a ghost
-// (phone unlinked / deauthorized while the socket looked alive) and mark it UNLINKED.
-const GHOST_FAIL_THRESHOLD = 3;
+const GHOST_FAIL_THRESHOLD = 3;       // un-acked sends before we declare the session dead
+const MESSAGE_ACK_TIMEOUT_MS = Number(process.env.MESSAGE_ACK_TIMEOUT_MS) || 15000;
+const logger = pino({ level: 'silent' });
 
-const NEXTJS_WEBHOOK_URL = process.env.NEXTJS_WEBHOOK_URL || "http://127.0.0.1:3000/api/whatsapp-engine/webhook";
+const NEXTJS_WEBHOOK_URL = process.env.NEXTJS_WEBHOOK_URL || 'http://127.0.0.1:3000/api/whatsapp-engine/webhook';
 
-// Force a tenant to UNLINKED everywhere (memory + DB via webhook) and tear down its
-// socket. Used when we detect a ghost/dead session so the customer panel stops
-// showing "connected" on a number that has actually been unlinked.
-function markSessionUnlinked(strTenantId, reason) {
-    console.log(`[Tenant ${strTenantId}] 🔌 Marking UNLINKED — ${reason}`);
-    const sock = activeClients.get(strTenantId);
-    cleanupSocket(sock);
-    activeClients.delete(strTenantId);
-    currentSock.delete(strTenantId);
-    sendFailCounts.delete(strTenantId);
-    sessionData.set(strTenantId, { status: 'UNLINKED', qr: null });
-    fetch(NEXTJS_WEBHOOK_URL, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ eventType: "status_update", tenantId: strTenantId, status: "UNLINKED", number: null }),
+const authDir = (tid) => path.join(__dirname, `baileys_auth/tenant_${tid}`);
+const hasCreds = (tid) => fs.existsSync(path.join(authDir(tid), 'creds.json'));
+
+// Fire-and-forget webhook to Next.js (never throws into caller).
+function notify(payload) {
+    return fetch(NEXTJS_WEBHOOK_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
     }).catch(() => { });
 }
 
-// Fully dispose a socket we're abandoning: drop all listeners and close the WS so
-// it can't linger, fire stale events, or hold a SECOND connection open on the same
-// auth — which WhatsApp punishes with a conflict/replaced (440) disconnect, i.e. a
-// self-inflicted reconnect storm. Safe to call multiple times / on a dead socket.
+// True only if the underlying WebSocket is actually OPEN. The CONNECTED flag can
+// lie when a socket goes half-open (TCP dead, no 'close' yet) — sending on it just
+// drops the message into the void. Checking the live WS lets us re-wake first.
+function isSocketAlive(sock) {
+    try { return sock?.ws?.isOpen === true; } catch { return false; }
+}
+
+// Fully dispose a socket we're abandoning: drop listeners + close the WS so it
+// can't linger, fire stale events, or hold a SECOND connection open on the same
+// creds (which WhatsApp punishes with a 440). Safe to call on a dead socket.
 function cleanupSocket(sock) {
     if (!sock) return;
-    try { sock.ev.removeAllListeners(); } catch (e) { }
-    try { sock.ws.close(); } catch (e) { }
-    try { sock.end?.(undefined); } catch (e) { }
+    try { sock.ev.removeAllListeners(); } catch { }
+    try { sock.ws?.close(); } catch { }
+    try { sock.end?.(undefined); } catch { }
 }
 
-// True only if the underlying WebSocket is actually OPEN. The CONNECTED flag in
-// sessionData can lie when a socket goes half-open (TCP dead, no 'close' event yet);
-// sending on it drops the message into the void → ack timeout. Checking the live WS
-// lets us re-wake a fresh socket BEFORE sending instead of failing the send.
-function isSocketAlive(sock) {
-    try { return sock?.ws?.isOpen === true; } catch (e) { return false; }
-}
-
-// Exponential backoff per tenant so a session that keeps dropping isn't hammered
-// with immediate reconnects (which makes the churn worse). Reset on a healthy open.
-function nextReconnectDelay(strTenantId, baseMs) {
-    const n = reconnectAttempts.get(strTenantId) || 0;
-    reconnectAttempts.set(strTenantId, n + 1);
+// Exponential backoff per tenant, reset on a healthy 'open'.
+function nextReconnectDelay(tid, baseMs) {
+    const n = reconnectAttempts.get(tid) || 0;
+    reconnectAttempts.set(tid, n + 1);
     return Math.min(baseMs * Math.pow(2, n), MAX_RECONNECT_DELAY_MS);
 }
 
-// How long (ms) to wait for WhatsApp's SERVER_ACK before treating a send as
-// unconfirmed/failed. A resolved sendMessage() only means the stanza reached the
-// socket — NOT that WhatsApp accepted & relayed it. Override via env if needed.
-const MESSAGE_ACK_TIMEOUT_MS = Number(process.env.MESSAGE_ACK_TIMEOUT_MS) || 15000;
-
-// PER-TENANT ACK REGISTRY (socket-independent).
-//
-// A WhatsApp SERVER_ACK is the real proof a message left the device — the
-// sendMessage() promise only means the stanza hit the socket. So we wait for that
-// ack before reporting success.
-//
-// CRITICAL: the ack can arrive on a DIFFERENT socket than the one that sent the
-// message, because a flaky unofficial session may drop & reconnect during the wait.
-// If the waiter is bound to the sending socket (the old design), that swapped-in
-// ack is missed and we falsely report "did not acknowledge". So the registry is
-// keyed by TENANT, not socket: every socket (old or freshly reconnected) feeds acks
-// into the same per-tenant buffer via recordAck(), and a waiter resolves regardless
-// of which socket the ack landed on.
-//
-// SERVER_ACK=2 (accepted/relayed), DELIVERY_ACK=3, READ=4/5 all count. We also
-// BUFFER acks that arrive before wait() is called, so a fast ack is never missed.
-const ackRegistries = new Map(); // strTenantId -> { seen: Map<wamid,status>, waiters: Map<wamid,fn> }
-
-function getAckRegistry(strTenantId) {
-    let reg = ackRegistries.get(strTenantId);
-    if (!reg) { reg = { seen: new Map(), waiters: new Map() }; ackRegistries.set(strTenantId, reg); }
-    return reg;
+// Force a tenant to UNLINKED everywhere (memory + DB via webhook) and tear down.
+function markUnlinked(tid, reason) {
+    console.log(`[${tid}] 🔌 UNLINKED — ${reason}`);
+    cleanupSocket(sockets.get(tid));
+    sockets.delete(tid);
+    sendFailCounts.delete(tid);
+    sessionData.set(tid, { status: 'UNLINKED', qr: null });
+    notify({ eventType: 'status_update', tenantId: tid, status: 'UNLINKED', number: null });
 }
 
-// Feed an ack (from ANY socket) into the tenant buffer; resolve a pending waiter.
-function recordAck(strTenantId, wamid, status) {
+// -----------------------------------------------------------------------------
+// PER-TENANT ACK REGISTRY (socket-independent)
+// A WhatsApp SERVER_ACK (status>=2) is the real proof a message left the device;
+// sendMessage() resolving only means the stanza hit the socket. The ack can arrive
+// on a DIFFERENT socket than the one that sent it (flaky session reconnects mid
+// send), so we key the registry by TENANT, not socket, and buffer early acks.
+// -----------------------------------------------------------------------------
+const ackRegistries = new Map(); // tid -> { seen: Map<wamid,status>, waiters: Map<wamid,fn> }
+
+function getAckRegistry(tid) {
+    let reg = ackRegistries.get(tid);
+    if (!reg) { reg = { seen: new Map(), waiters: new Map() }; ackRegistries.set(tid, reg); }
+    return reg;
+}
+function recordAck(tid, wamid, status) {
     if (!wamid || typeof status !== 'number' || status < 2) return;
-    const reg = getAckRegistry(strTenantId);
-    // keep the highest status seen so a later READ doesn't downgrade
+    const reg = getAckRegistry(tid);
     if (!reg.seen.has(wamid) || status > reg.seen.get(wamid)) reg.seen.set(wamid, status);
-    // bound memory: keep only the most recent ~1000 acks per tenant (Map is FIFO)
-    if (reg.seen.size > 1000) reg.seen.delete(reg.seen.keys().next().value);
+    if (reg.seen.size > 1000) reg.seen.delete(reg.seen.keys().next().value); // bound memory
     const w = reg.waiters.get(wamid);
     if (w) { reg.waiters.delete(wamid); w({ acked: true, status }); }
 }
-
-// Resolves { acked:true, status } as soon as (or once) the ack arrives, or
-// { acked:false } after timeoutMs. Survives a socket swap mid-wait.
-function waitForAck(strTenantId, wamid, timeoutMs) {
-    const reg = getAckRegistry(strTenantId);
+function waitForAck(tid, wamid, timeoutMs) {
+    const reg = getAckRegistry(tid);
     return new Promise((resolve) => {
         if (reg.seen.has(wamid)) return resolve({ acked: true, status: reg.seen.get(wamid) });
-        const timer = setTimeout(() => {
-            reg.waiters.delete(wamid);
-            resolve({ acked: false, status: null });
-        }, timeoutMs);
+        const timer = setTimeout(() => { reg.waiters.delete(wamid); resolve({ acked: false, status: null }); }, timeoutMs);
         reg.waiters.set(wamid, (r) => { clearTimeout(timer); resolve(r); });
     });
 }
 
-// ---------------------------------------------------------
-// 🧠 MASTER WAKE-UP FUNCTION (BAILEYS)
-// ---------------------------------------------------------
-function wakeUpEngine(strTenantId, isFromUI = false) {
-    if (initializingLocks.has(strTenantId)) {
-        return initializingLocks.get(strTenantId);
-    }
+// -----------------------------------------------------------------------------
+// MASTER WAKE-UP — create (or re-create) the socket for a tenant.
+//   isFromUI=true  : user is on the QR screen; keep the socket & surface the QR.
+//   isFromUI=false : a background send triggered this; if it needs a QR the creds
+//                    are dead, so close and reject (don't spawn a QR nobody scans).
+// -----------------------------------------------------------------------------
+function wakeUp(tid, isFromUI = false) {
+    if (initLocks.has(tid)) return initLocks.get(tid);
 
-    let resolvePromise, rejectPromise;
-
-    const wakeUpPromise = new Promise(async (resolve, reject) => {
-        resolvePromise = resolve;
-        rejectPromise = reject;
-
-        console.log(`\n[Tenant ${strTenantId}] 🔄 WAKING UP BAILEYS SOCKET...`);
-        sessionData.set(strTenantId, { status: 'INITIALIZING', qr: null });
+    let resolveP, rejectP;
+    const promise = new Promise(async (resolve, reject) => {
+        resolveP = resolve; rejectP = reject;
+        console.log(`\n[${tid}] 🔄 Waking Baileys socket (fromUI=${isFromUI})...`);
+        sessionData.set(tid, { status: 'INITIALIZING', qr: null });
 
         try {
-            const authFolder = path.join(__dirname, `baileys_auth/tenant_${strTenantId}`);
-            const { state, saveCreds } = await useMultiFileAuthState(authFolder);
-
-            const logger = pino({ level: 'silent' });
-            const { version, isLatest } = await fetchLatestBaileysVersion();
-            console.log(`[Tenant ${strTenantId}] Using WA v${version.join('.')}, isLatest: ${isLatest}`);
+            const { state, saveCreds } = await useMultiFileAuthState(authDir(tid));
+            const { version } = await fetchLatestBaileysVersion();
 
             const sock = makeWASocket({
                 version,
-                auth: {
-                    creds: state.creds,
-                    keys: makeCacheableSignalKeyStore(state.keys, logger),
-                },
+                auth: { creds: state.creds, keys: makeCacheableSignalKeyStore(state.keys, logger) },
                 printQRInTerminal: false,
                 logger,
                 browser: ['Ubuntu', 'Chrome', '110.0.5481.77'],
@@ -177,486 +180,325 @@ function wakeUpEngine(strTenantId, isFromUI = false) {
 
             sock.ev.on('creds.update', saveCreds);
 
-            // ── CONNECTION STATE ──
+            // ── CONNECTION LIFECYCLE ──
             sock.ev.on('connection.update', async (update) => {
                 const { connection, lastDisconnect, qr } = update;
 
+                // QR generated
                 if (qr) {
-                    console.log(`[Tenant ${strTenantId}] 📲 QR CODE GENERATED!`);
+                    console.log(`[${tid}] 📲 QR generated`);
                     try {
                         const qrImage = await qrcode.toDataURL(qr);
-                        sessionData.set(strTenantId, { status: 'QR_READY', qr: qrImage });
-
-                        try {
-                            await fetch(NEXTJS_WEBHOOK_URL, {
-                                method: "POST",
-                                headers: { "Content-Type": "application/json" },
-                                body: JSON.stringify({
-                                    eventType: "status_update",
-                                    tenantId: strTenantId,
-                                    status: 'QR_READY',
-                                    qr: qrImage
-                                })
-                            });
-                        } catch (webhookErr) {
-                            console.error(`[Tenant ${strTenantId}] Webhook error on QR:`, webhookErr.message);
-                        }
+                        sessionData.set(tid, { status: 'QR_READY', qr: qrImage });
+                        notify({ eventType: 'status_update', tenantId: tid, status: 'QR_READY', qr: qrImage });
                     } catch (e) {
-                        console.error(`[Tenant ${strTenantId}] QR generation error:`, e.message);
+                        console.error(`[${tid}] QR encode error:`, e.message);
                     }
-
+                    // Background wake that hit a QR => creds are dead; don't keep a QR
+                    // socket open that nobody is watching.
                     if (!isFromUI) {
-                        console.log(`[Tenant ${strTenantId}] 🛑 Background wake — closing socket after QR.`);
-                        sock.ev.removeAllListeners('connection.update');
-                        try { sock.ws.close(); } catch (e) { }
-                        sessionData.set(strTenantId, { status: 'UNLINKED', qr: null });
-                        rejectPromise(new Error("Session expired. User must re-scan QR code."));
+                        console.log(`[${tid}] 🛑 Background wake needs QR — closing (creds expired).`);
+                        cleanupSocket(sock);
+                        sessionData.set(tid, { status: 'UNLINKED', qr: null });
+                        initLocks.delete(tid);
+                        rejectP(new Error('Session expired. User must re-scan QR code.'));
                     }
+                    return;
                 }
 
-                if (connection === 'close') {
-                    const statusCode = lastDisconnect?.error?.output?.statusCode;
-                    console.log(`[Tenant ${strTenantId}] 🔴 Connection closed. Code: ${statusCode}`);
+                // Connected
+                if (connection === 'open') {
+                    const number = sock.user?.id?.split(':')[0] || sock.user?.id || null;
+                    console.log(`[${tid}] 🟢 CONNECTED (${number})`);
+                    reconnectAttempts.delete(tid);
+                    sendFailCounts.delete(tid);
+                    sockets.set(tid, sock);
+                    sessionData.set(tid, { status: 'CONNECTED', qr: null, number });
+                    initLocks.delete(tid);
+                    resolveP(sock);
+                    notify({ eventType: 'status_update', tenantId: tid, status: 'CONNECTED', number });
+                    return;
+                }
 
-                    // If this socket was already superseded by a newer one (e.g. a send
-                    // forced a re-wake), this is a stale close from an abandoned socket.
-                    // Just tear it down — do NOT reconnect, or we'd spawn a duplicate
-                    // socket and start a conflict war. (Self-inflicted churn fix.)
-                    if (currentSock.has(strTenantId) && currentSock.get(strTenantId) !== sock) {
-                        console.log(`[Tenant ${strTenantId}] ↩️ Stale socket closed — ignoring (superseded).`);
+                // Closed
+                if (connection === 'close') {
+                    const code = lastDisconnect?.error?.output?.statusCode;
+                    console.log(`[${tid}] 🔴 Closed (code=${code})`);
+
+                    // If a newer socket already superseded this one, this is a stale
+                    // close from an abandoned socket — tear down, do NOT reconnect
+                    // (reconnecting would spawn a duplicate and start a 440 war).
+                    if (sockets.has(tid) && sockets.get(tid) !== sock) {
+                        console.log(`[${tid}] ↩️ Stale close ignored (superseded).`);
                         cleanupSocket(sock);
                         return;
                     }
 
-                    activeClients.delete(strTenantId);
-                    currentSock.delete(strTenantId);
                     cleanupSocket(sock);
+                    sockets.delete(tid);
 
-                    const isLoggedOut = (
-                        statusCode === DisconnectReason.loggedOut ||   // 401
-                        statusCode === DisconnectReason.forbidden ||   // 403 (banned)
-                        statusCode === DisconnectReason.badSession ||  // 500 (corrupt creds)
-                        statusCode === 405
-                    );
+                    const loggedOut = code === DisconnectReason.loggedOut     // 401
+                        || code === DisconnectReason.forbidden                // 403 banned
+                        || code === DisconnectReason.badSession               // 500 corrupt creds
+                        || code === 405;
+                    const conflict = code === DisconnectReason.connectionReplaced; // 440
+                    const reconnect = code === DisconnectReason.connectionClosed   // 428
+                        || code === DisconnectReason.connectionLost               // 408
+                        || code === DisconnectReason.timedOut                     // 408
+                        || code === DisconnectReason.restartRequired             // 515 (part of pairing)
+                        || code === DisconnectReason.unavailableService;         // 503
 
-                    // 440 = connectionReplaced: another client took over this WhatsApp
-                    // session (user opened WhatsApp Web elsewhere, or a duplicate socket).
-                    // Reconnecting immediately just kicks them back → endless war. Do NOT
-                    // auto-reconnect; let the next genuine send auto-wake instead.
-                    const isConflict = statusCode === DisconnectReason.connectionReplaced; // 440
-
-                    const shouldReconnect = (
-                        statusCode === DisconnectReason.connectionClosed ||   // 428
-                        statusCode === DisconnectReason.connectionLost ||     // 408
-                        statusCode === DisconnectReason.timedOut ||           // 408
-                        statusCode === DisconnectReason.restartRequired ||    // 515
-                        statusCode === DisconnectReason.unavailableService    // 503
-                    );
-
-                    if (isLoggedOut) {
-                        console.log(`[Tenant ${strTenantId}] 🔴 LOGGED OUT (Code: ${statusCode}). Clearing session.`);
-                        sessionData.set(strTenantId, { status: 'UNLINKED', qr: null });
-
-                        const authFolder = path.join(__dirname, `baileys_auth/tenant_${strTenantId}`);
-                        if (fs.existsSync(authFolder)) {
-                            fs.rmSync(authFolder, { recursive: true, force: true });
-                        }
-
-                        try {
-                            await fetch(NEXTJS_WEBHOOK_URL, {
-                                method: "POST",
-                                headers: { "Content-Type": "application/json" },
-                                body: JSON.stringify({
-                                    eventType: "status_update",
-                                    tenantId: strTenantId,
-                                    status: 'UNLINKED',
-                                    number: null
-                                })
-                            });
-                        } catch (e) { }
-
-                        // ✅ FIX: Release the lock BEFORE rejecting so the next wakeUpEngine can proceed
-                        reconnectAttempts.delete(strTenantId);
-                        initializingLocks.delete(strTenantId);
-                        rejectPromise(new Error(`Logged out (${statusCode})`));
-
-                    } else if (isConflict) {
-                        console.log(`[Tenant ${strTenantId}] ⚔️ Connection replaced (440). Not auto-reconnecting (avoids a conflict war).`);
-                        sessionData.set(strTenantId, { status: 'UNLINKED', qr: null });
-                        reconnectAttempts.delete(strTenantId);
-                        initializingLocks.delete(strTenantId);
-                        rejectPromise(new Error(`Connection replaced (440)`));
-
-                    } else if (shouldReconnect) {
-                        // restartRequired (515) is a normal part of pairing — reconnect
-                        // fast and don't count it toward backoff. Everything else backs off
-                        // exponentially so a chronically flaky session isn't hammered.
-                        const delayMs = statusCode === DisconnectReason.restartRequired
-                            ? 500
-                            : nextReconnectDelay(strTenantId, 5000);
-                        console.log(`[Tenant ${strTenantId}] ⚠️ Auto-reconnecting in ${delayMs}ms... (Code: ${statusCode})`);
-
-                        // ✅ THE CRITICAL FIX:
-                        // Release the lock and reject THIS promise BEFORE the timeout fires.
-                        // This ensures the new wakeUpEngine() call creates a FRESH socket
-                        // instead of getting stuck returning this dead promise.
-                        initializingLocks.delete(strTenantId);
-                        rejectPromise(new Error(`Reconnecting after code ${statusCode}`));
-
+                    if (loggedOut) {
+                        console.log(`[${tid}] 🔴 Logged out — wiping creds.`);
+                        sessionData.set(tid, { status: 'UNLINKED', qr: null });
+                        try { fs.rmSync(authDir(tid), { recursive: true, force: true }); } catch { }
+                        reconnectAttempts.delete(tid);
+                        initLocks.delete(tid);
+                        notify({ eventType: 'status_update', tenantId: tid, status: 'UNLINKED', number: null });
+                        rejectP(new Error(`Logged out (${code})`));
+                    } else if (conflict) {
+                        // Another client took over. Reconnecting just kicks them back
+                        // => endless war. Leave UNLINKED; the next real send re-wakes.
+                        console.log(`[${tid}] ⚔️ Connection replaced (440) — not auto-reconnecting.`);
+                        sessionData.set(tid, { status: 'UNLINKED', qr: null });
+                        reconnectAttempts.delete(tid);
+                        initLocks.delete(tid);
+                        rejectP(new Error('Connection replaced (440)'));
+                    } else if (reconnect) {
+                        // 515 restartRequired is normal during pairing — reconnect fast,
+                        // don't count toward backoff. Everything else backs off.
+                        const delayMs = code === DisconnectReason.restartRequired ? 500 : nextReconnectDelay(tid, 5000);
+                        console.log(`[${tid}] ⚠️ Reconnecting in ${delayMs}ms (code=${code})`);
+                        // Release the lock + reject BEFORE the timer so the reconnect
+                        // makes a FRESH socket instead of returning this dead promise.
+                        initLocks.delete(tid);
+                        rejectP(new Error(`Reconnecting after ${code}`));
                         setTimeout(() => {
-                            wakeUpEngine(strTenantId, isFromUI).catch((err) => {
-                                console.log(`[Tenant ${strTenantId}] Reconnect attempt ended: ${err.message}`);
-                            });
+                            wakeUp(tid, isFromUI).catch((e) => console.log(`[${tid}] reconnect ended: ${e.message}`));
                         }, delayMs);
-
                     } else {
-                        // Unknown close code — just clean up
-                        sessionData.set(strTenantId, { status: 'UNLINKED', qr: null });
-                        reconnectAttempts.delete(strTenantId);
-                        initializingLocks.delete(strTenantId);
-                        rejectPromise(new Error(`Connection closed with code ${statusCode}`));
+                        console.log(`[${tid}] ❓ Unknown close (code=${code}) — leaving UNLINKED.`);
+                        sessionData.set(tid, { status: 'UNLINKED', qr: null });
+                        reconnectAttempts.delete(tid);
+                        initLocks.delete(tid);
+                        rejectP(new Error(`Closed with code ${code}`));
                     }
-                }
-
-                if (connection === 'open') {
-                    const linkedNumber = sock.user?.id?.split(':')[0] || sock.user?.id;
-                    console.log(`[Tenant ${strTenantId}] 🟢 CONNECTED! Number: ${linkedNumber}`);
-
-                    reconnectAttempts.delete(strTenantId); // healthy again — reset backoff
-                    currentSock.set(strTenantId, sock);     // this is now THE live socket
-                    sessionData.set(strTenantId, { status: 'CONNECTED', qr: null, number: linkedNumber });
-                    activeClients.set(strTenantId, sock);
-                    resolvePromise(sock);
-
-                    try {
-                        await fetch(NEXTJS_WEBHOOK_URL, {
-                            method: "POST",
-                            headers: { "Content-Type": "application/json" },
-                            body: JSON.stringify({
-                                eventType: "status_update",
-                                tenantId: strTenantId,
-                                status: 'CONNECTED',
-                                number: linkedNumber
-                            })
-                        });
-                    } catch (e) {
-                        console.error(`[Tenant ${strTenantId}] Webhook error:`, e.message);
-                    }
+                    return;
                 }
             });
 
             // ── INCOMING MESSAGES ──
             sock.ev.on('messages.upsert', async ({ messages, type }) => {
                 if (type !== 'notify') return;
-
                 for (const msg of messages) {
-                    if (!msg.message || msg.key.fromMe) continue;
-
-                    const remoteJid = msg.key.remoteJid;
-                    if (!remoteJid || remoteJid.endsWith('@g.us') || remoteJid.endsWith('@broadcast')) continue;
-
-                    const from = remoteJid.split('@')[0];
-                    const senderName = msg.pushName || "Unknown Contact";
-
-                    let text = msg.message.conversation ||
-                        msg.message.extendedTextMessage?.text ||
-                        msg.message.imageMessage?.caption ||
-                        msg.message.videoMessage?.caption ||
-                        msg.message.documentMessage?.caption || "";
-
-                    const msgType = Object.keys(msg.message)[0];
-                    const hasMedia = ['imageMessage', 'videoMessage', 'audioMessage', 'documentMessage'].includes(msgType);
-
-                    console.log(`[Tenant ${strTenantId}] 📩 Incoming from ${from} | hasMedia: ${hasMedia}`);
-
-                    let payload = {
-                        eventType: "incoming_message",
-                        tenantId: strTenantId,
-                        from,
-                        senderName,
-                        text,
-                        hasMedia,
-                        mediaType: null,
-                        mediaData: null,
-                        mediaName: null,
-                        mediaMime: null,
-                    };
-
-                    if (hasMedia) {
-                        try {
-                            const buffer = await downloadMediaMessage(msg, 'buffer', {}, { logger: pino({ level: 'silent' }) });
-                            const mediaMsg = msg.message[msgType];
-
-                            payload.mediaMime = mediaMsg.mimetype;
-                            payload.mediaData = `data:${mediaMsg.mimetype};base64,${buffer.toString('base64')}`;
-                            payload.mediaName = mediaMsg.fileName || `media_${Date.now()}`;
-
-                            if (msgType === 'imageMessage') payload.mediaType = 'image';
-                            else if (msgType === 'videoMessage') payload.mediaType = 'video';
-                            else if (msgType === 'audioMessage') payload.mediaType = 'audio';
-                            else payload.mediaType = 'document';
-
-                            if (!payload.text) payload.text = `[${payload.mediaType}]`;
-                        } catch (mediaErr) {
-                            console.error(`[Tenant ${strTenantId}] Media error:`, mediaErr.message);
-                            payload.text = payload.text || "[media error]";
-                        }
-                    }
-
                     try {
-                        await fetch(NEXTJS_WEBHOOK_URL, {
-                            method: "POST",
-                            headers: { "Content-Type": "application/json" },
-                            body: JSON.stringify(payload)
-                        });
+                        if (!msg.message || msg.key.fromMe) continue;
+                        const jid = msg.key.remoteJid;
+                        if (!jid || jid.endsWith('@g.us') || jid.endsWith('@broadcast')) continue;
+
+                        const from = jid.split('@')[0];
+                        const senderName = msg.pushName || 'Unknown Contact';
+                        let text = msg.message.conversation
+                            || msg.message.extendedTextMessage?.text
+                            || msg.message.imageMessage?.caption
+                            || msg.message.videoMessage?.caption
+                            || msg.message.documentMessage?.caption || '';
+
+                        const msgType = Object.keys(msg.message)[0];
+                        const mediaTypes = ['imageMessage', 'videoMessage', 'audioMessage', 'documentMessage'];
+                        const hasMedia = mediaTypes.includes(msgType);
+
+                        const payload = {
+                            eventType: 'incoming_message', tenantId: tid, from, senderName, text,
+                            hasMedia, mediaType: null, mediaData: null, mediaName: null, mediaMime: null,
+                        };
+
+                        if (hasMedia) {
+                            try {
+                                const buffer = await downloadMediaMessage(msg, 'buffer', {}, { logger });
+                                const m = msg.message[msgType];
+                                payload.mediaMime = m.mimetype;
+                                payload.mediaData = `data:${m.mimetype};base64,${buffer.toString('base64')}`;
+                                payload.mediaName = m.fileName || `media_${Date.now()}`;
+                                payload.mediaType = msgType === 'imageMessage' ? 'image'
+                                    : msgType === 'videoMessage' ? 'video'
+                                    : msgType === 'audioMessage' ? 'audio' : 'document';
+                                if (!payload.text) payload.text = `[${payload.mediaType}]`;
+                            } catch (e) {
+                                console.error(`[${tid}] media download error:`, e.message);
+                                payload.text = payload.text || '[media error]';
+                            }
+                        }
+                        await notify(payload);
                     } catch (e) {
-                        console.error(`[Tenant ${strTenantId}] Incoming webhook error:`, e.message);
+                        console.error(`[${tid}] incoming handler error:`, e.message);
                     }
                 }
             });
 
-            // ── MESSAGE ACK ──
+            // ── ACKS (delivery receipts) ──
             sock.ev.on('messages.update', async (updates) => {
-                for (const update of updates) {
-                    // Feed the per-tenant ack registry so an in-flight /send resolves even
-                    // when this ack arrives on a freshly reconnected socket (not the sender).
-                    recordAck(strTenantId, update.key?.id, update.update?.status);
-
-                    if (update.update.status) {
-                        const statusVal = update.update.status;
-                        let statusStr;
-                        if (statusVal === 2) statusStr = 'sent';
-                        else if (statusVal === 3) statusStr = 'delivered';
-                        else if (statusVal === 4 || statusVal === 5) statusStr = 'read';
-                        else continue;
-
-                        const wamid = update.key.id;
-                        console.log(`[Tenant ${strTenantId}] ✅ ACK: ${wamid} → ${statusStr.toUpperCase()}`);
-
-                        try {
-                            await fetch(NEXTJS_WEBHOOK_URL, {
-                                method: "POST",
-                                headers: { "Content-Type": "application/json" },
-                                body: JSON.stringify({
-                                    eventType: "message_ack",
-                                    tenantId: strTenantId,
-                                    wamid,
-                                    status: statusStr
-                                })
-                            });
-                        } catch (e) { }
+                for (const u of updates) {
+                    try {
+                        recordAck(tid, u.key?.id, u.update?.status);
+                        const s = u.update?.status;
+                        if (!s) continue;
+                        const statusStr = s === 2 ? 'sent' : s === 3 ? 'delivered' : (s === 4 || s === 5) ? 'read' : null;
+                        if (!statusStr) continue;
+                        notify({ eventType: 'message_ack', tenantId: tid, wamid: u.key.id, status: statusStr });
+                    } catch (e) {
+                        console.error(`[${tid}] ack handler error:`, e.message);
                     }
                 }
             });
 
         } catch (err) {
-            console.error(`[Tenant ${strTenantId}] ❌ CRASH:`, err.message);
-            sessionData.set(strTenantId, { status: 'ERROR', message: err.message });
-            initializingLocks.delete(strTenantId);
-            rejectPromise(err);
+            console.error(`[${tid}] ❌ wakeUp crash:`, err.message);
+            sessionData.set(tid, { status: 'ERROR', message: err.message });
+            initLocks.delete(tid);
+            rejectP(err);
         }
     });
 
-    // ✅ FIX: Don't use .finally() to delete the lock anymore.
-    // The lock is now deleted MANUALLY inside the handlers (before reject is called),
-    // so the reconnect timer fires AFTER the lock is clear.
-    initializingLocks.set(strTenantId, wakeUpPromise);
-
-    return wakeUpPromise;
+    initLocks.set(tid, promise);
+    return promise;
 }
 
-// ---------------------------------------------------------
-// 1. START FROM UI
-// ---------------------------------------------------------
-app.post('/api/whatsapp/start', async (req, res) => {
+// -----------------------------------------------------------------------------
+// HTTP API
+// -----------------------------------------------------------------------------
+
+// 1) START (from UI)
+app.post('/api/whatsapp/start', (req, res) => {
     const { tenantId } = req.body;
-    if (!tenantId) return res.status(400).json({ error: "tenantId is required" });
+    if (!tenantId) return res.status(400).json({ error: 'tenantId is required' });
+    const tid = String(tenantId);
 
-    const strTenantId = String(tenantId);
-
-    if (activeClients.has(strTenantId) && sessionData.get(strTenantId)?.status === 'CONNECTED') {
-        return res.json({ success: true, message: "Engine already running." });
+    if (sockets.has(tid) && sessionData.get(tid)?.status === 'CONNECTED' && isSocketAlive(sockets.get(tid))) {
+        return res.json({ success: true, message: 'Engine already running.' });
     }
-
-    wakeUpEngine(strTenantId, true).catch(() => { });
-    res.json({ success: true, message: "Initialization started." });
+    wakeUp(tid, true).catch(() => { });
+    res.json({ success: true, message: 'Initialization started.' });
 });
 
-// ---------------------------------------------------------
-// 2. GET CURRENT STATUS
-// ---------------------------------------------------------
+// 2) STATUS
 app.get(['/api/whatsapp/status/:tenantId', '/api/whatsapp/status'], (req, res) => {
     const tenantId = req.params.tenantId || req.query.tenantId;
-
-    if (!tenantId || tenantId === 'undefined') {
+    if (!tenantId || tenantId === 'undefined') return res.json({ status: 'UNLINKED', qr: null });
+    const tid = String(tenantId);
+    const data = sessionData.get(tid) || { status: 'UNLINKED', qr: null };
+    // Honesty check: don't report CONNECTED on a dead/half-open socket.
+    if (data.status === 'CONNECTED' && !isSocketAlive(sockets.get(tid))) {
         return res.json({ status: 'UNLINKED', qr: null });
     }
-
-    const strTenantId = String(tenantId);
-    const data = sessionData.get(strTenantId) || { status: 'UNLINKED', qr: null };
-
-    // Honesty check: if we claim CONNECTED, the underlying socket must actually be
-    // open. A phone-side unlink can leave a stale CONNECTED (half-open socket) —
-    // this stops the customer panel from showing "connected" on a dead socket.
-    if (data.status === 'CONNECTED' && !isSocketAlive(activeClients.get(strTenantId))) {
-        return res.json({ status: 'UNLINKED', qr: null });
-    }
-
     res.json(data);
 });
 
-// ---------------------------------------------------------
-// 3. SEND MESSAGE
-// ---------------------------------------------------------
+// 3) SEND
 app.post('/api/whatsapp/send', async (req, res) => {
     const { tenantId, to, message, media } = req.body;
+    if (!tenantId || !to) return res.status(400).json({ success: false, error: 'Missing tenantId or to' });
+    if (!message && !media) return res.status(400).json({ success: false, error: 'Missing message or media' });
 
-    if (!tenantId || !to) {
-        return res.status(400).json({ success: false, error: "Missing parameters: tenantId and to are required" });
-    }
-    if (!message && !media) {
-        return res.status(400).json({ success: false, error: "Missing parameters: message or media is required" });
-    }
+    const tid = String(tenantId);
+    let sock = sockets.get(tid);
 
-    const strTenantId = String(tenantId);
-    let sock = activeClients.get(strTenantId);
-
-    // Re-wake if there's no socket, the status isn't CONNECTED, OR the socket is
-    // half-open (status lies). Sending on a half-open socket silently drops the
-    // message → ack timeout, so we get a fresh socket first.
-    if (!sock || sessionData.get(strTenantId)?.status !== 'CONNECTED' || !isSocketAlive(sock)) {
-        const authFolder = path.join(__dirname, `baileys_auth/tenant_${strTenantId}`);
-        const hasCreds = fs.existsSync(authFolder) && fs.existsSync(path.join(authFolder, 'creds.json'));
-
-        if (!hasCreds) {
-            return res.status(400).json({ success: false, error: "WhatsApp disconnected. Needs re-scan." });
-        }
-
-        console.log(`[Tenant ${strTenantId}] 💤 Auto-Waking (socket alive: ${isSocketAlive(sock)})...`);
+    // Re-wake if no socket / not connected / half-open. Sending on a half-open
+    // socket silently drops -> ack timeout, so we get a fresh socket first.
+    if (!sock || sessionData.get(tid)?.status !== 'CONNECTED' || !isSocketAlive(sock)) {
+        if (!hasCreds(tid)) return res.status(400).json({ success: false, error: 'WhatsApp disconnected. Needs re-scan.' });
+        console.log(`[${tid}] 💤 Auto-waking for send (alive=${isSocketAlive(sock)})...`);
         try {
-            sock = await wakeUpEngine(strTenantId, false);
-        } catch (error) {
-            return res.status(400).json({ success: false, error: "WhatsApp disconnected. Needs re-scan." });
+            sock = await wakeUp(tid, false);
+        } catch {
+            return res.status(400).json({ success: false, error: 'WhatsApp disconnected. Needs re-scan.' });
         }
     }
 
     try {
-        const cleanNumber = to.replace(/\D/g, "");
-        const chatId = `${cleanNumber}@s.whatsapp.net`;
+        const clean = String(to).replace(/\D/g, '');
+        const chatId = `${clean}@s.whatsapp.net`;
 
-        // ✅ Verify the recipient is actually on WhatsApp. Sending to a number that
-        // isn't registered silently "succeeds" but never delivers — a major cause of
-        // logs showing Sent when nothing arrived. Baileys filters unregistered numbers
-        // out of the result, so an EMPTY array = not on WhatsApp. `undefined` = the
-        // lookup was inconclusive (e.g. network) → don't block, let the ack decide.
+        // Verify the recipient is on WhatsApp. Empty array = not registered (a send
+        // there "succeeds" but never delivers). undefined/throw = inconclusive -> allow.
         try {
-            const waInfo = await sock.onWhatsApp(cleanNumber);
-            if (Array.isArray(waInfo) && waInfo.length === 0) {
-                console.warn(`[Tenant ${strTenantId}] ⛔ ${cleanNumber} is NOT on WhatsApp.`);
-                return res.status(400).json({ success: false, error: `The number ${cleanNumber} is not registered on WhatsApp.` });
+            const info = await sock.onWhatsApp(clean);
+            if (Array.isArray(info) && info.length === 0) {
+                return res.status(400).json({ success: false, error: `The number ${clean} is not registered on WhatsApp.` });
             }
-        } catch (checkErr) {
-            console.warn(`[Tenant ${strTenantId}] onWhatsApp lookup failed (continuing): ${checkErr.message}`);
+        } catch (e) {
+            console.warn(`[${tid}] onWhatsApp lookup failed (continuing): ${e.message}`);
         }
 
-        let sentMsg;
+        let sent;
         if (media) {
-            const base64Data = media.data.includes(',') ? media.data.split(',')[1] : media.data;
-            const buffer = Buffer.from(base64Data, 'base64');
+            const b64 = media.data.includes(',') ? media.data.split(',')[1] : media.data;
+            const buffer = Buffer.from(b64, 'base64');
             const mimetype = media.mimetype;
             const fileName = media.filename || 'file';
-
-            let msgContent = {};
-            if (mimetype.startsWith('image/')) {
-                msgContent = { image: buffer, caption: message || '' };
-            } else if (mimetype.startsWith('video/')) {
-                msgContent = { video: buffer, caption: message || '', mimetype };
-            } else if (mimetype.startsWith('audio/')) {
-                msgContent = { audio: buffer, mimetype, ptt: false };
-            } else {
-                msgContent = { document: buffer, mimetype, fileName, caption: message || '' };
-            }
-
-            sentMsg = await sock.sendMessage(chatId, msgContent);
+            let content;
+            if (mimetype.startsWith('image/')) content = { image: buffer, caption: message || '' };
+            else if (mimetype.startsWith('video/')) content = { video: buffer, caption: message || '', mimetype };
+            else if (mimetype.startsWith('audio/')) content = { audio: buffer, mimetype, ptt: false };
+            else content = { document: buffer, mimetype, fileName, caption: message || '' };
+            sent = await sock.sendMessage(chatId, content);
         } else {
-            sentMsg = await sock.sendMessage(chatId, { text: message });
+            sent = await sock.sendMessage(chatId, { text: message });
         }
 
-        const wamid = sentMsg.key.id;
+        const wamid = sent.key.id;
 
-        // ✅ Wait for WhatsApp's SERVER_ACK before reporting success. sendMessage()
-        // resolving only means the stanza hit the socket; a dropped/half-open session
-        // logs "Sent" even though nothing was delivered. SERVER_ACK (status >= 2) means
-        // WhatsApp accepted the message and will relay it (no need for the recipient to
-        // be online — that's DELIVERY_ACK=3, which we also accept). The per-tenant
-        // registry buffers acks AND survives a socket swap, so a fast or cross-socket
-        // ack is never missed.
-        const ack = await waitForAck(strTenantId, wamid, MESSAGE_ACK_TIMEOUT_MS);
+        // Wait for SERVER_ACK before reporting success (see ack registry note above).
+        const ack = await waitForAck(tid, wamid, MESSAGE_ACK_TIMEOUT_MS);
         if (!ack.acked) {
-            console.warn(`[Tenant ${strTenantId}] ⚠️ No WhatsApp ack for ${wamid} within ${MESSAGE_ACK_TIMEOUT_MS}ms — treating as NOT delivered.`);
-            // Count consecutive un-acked sends. Repeated failures on a "connected"
-            // socket mean the number was actually unlinked/deauthorized (a ghost) —
-            // mark it UNLINKED so the panel & automations stop treating it as live.
-            const fails = (sendFailCounts.get(strTenantId) || 0) + 1;
-            sendFailCounts.set(strTenantId, fails);
-            if (fails >= GHOST_FAIL_THRESHOLD) {
-                markSessionUnlinked(strTenantId, `${fails} consecutive un-acked sends (likely unlinked)`);
-            }
+            console.warn(`[${tid}] ⚠️ No ack for ${wamid} in ${MESSAGE_ACK_TIMEOUT_MS}ms — not delivered.`);
+            const fails = (sendFailCounts.get(tid) || 0) + 1;
+            sendFailCounts.set(tid, fails);
+            if (fails >= GHOST_FAIL_THRESHOLD) markUnlinked(tid, `${fails} consecutive un-acked sends (likely unlinked)`);
             return res.status(502).json({
-                success: false,
-                pending: true,
-                wamid,
-                error: "WhatsApp did not acknowledge the message within the timeout — it was not delivered. The session may have dropped; reconnect and retry."
+                success: false, pending: true, wamid,
+                error: 'WhatsApp did not acknowledge the message within the timeout — not delivered. The session may have dropped; reconnect and retry.',
             });
         }
 
-        sendFailCounts.delete(strTenantId); // healthy send — reset the ghost counter
-        console.log(`[Tenant ${strTenantId}] ✉️ Sent & acked to ${to} | WAMID: ${wamid} | ackStatus: ${ack.status}`);
+        sendFailCounts.delete(tid); // healthy send resets ghost counter
+        console.log(`[${tid}] ✉️ Sent+acked to ${clean} | ${wamid} | ack=${ack.status}`);
         res.json({ success: true, wamid, ackStatus: ack.status });
 
-    } catch (error) {
-        console.error(`[Tenant ${strTenantId}] ❌ Send error:`, error.message);
-        if (error.message.includes('Connection Closed') || error.message.includes('timeout')) {
-            activeClients.delete(strTenantId);
-            sessionData.set(strTenantId, { status: 'UNLINKED', qr: null });
-            return res.status(500).json({ success: false, error: "Socket timeout. Please reconnect." });
+    } catch (err) {
+        console.error(`[${tid}] ❌ Send error:`, err.message);
+        if (/Connection Closed|timed? ?out/i.test(err.message)) {
+            sockets.delete(tid);
+            sessionData.set(tid, { status: 'UNLINKED', qr: null });
+            return res.status(500).json({ success: false, error: 'Socket timeout. Please reconnect.' });
         }
-        res.status(500).json({ success: false, error: "Failed to send: " + error.message });
+        res.status(500).json({ success: false, error: 'Failed to send: ' + err.message });
     }
 });
 
-// ---------------------------------------------------------
-// 4. DISCONNECT
-// ---------------------------------------------------------
+// 4) DISCONNECT
 app.post('/api/whatsapp/disconnect', async (req, res) => {
     const { tenantId } = req.body;
-    const strTenantId = String(tenantId);
-    const sock = activeClients.get(strTenantId);
-
+    const tid = String(tenantId);
+    const sock = sockets.get(tid);
     if (sock) {
-        // Mark superseded FIRST so the resulting 'close' event is treated as a stale
-        // socket and doesn't schedule a reconnect.
-        currentSock.delete(strTenantId);
-        try {
-            await sock.logout();
-            console.log(`[Tenant ${strTenantId}] 🚪 Logged out.`);
-        } catch (e) { }
+        sockets.delete(tid); // mark superseded first so the 'close' won't reconnect
+        try { await sock.logout(); console.log(`[${tid}] 🚪 Logged out.`); } catch { }
         cleanupSocket(sock);
     }
-
-    activeClients.delete(strTenantId);
-    reconnectAttempts.delete(strTenantId);
-    sessionData.set(strTenantId, { status: 'UNLINKED', qr: null });
-
-    const authFolder = path.join(__dirname, `baileys_auth/tenant_${strTenantId}`);
-    if (fs.existsSync(authFolder)) {
-        fs.rmSync(authFolder, { recursive: true, force: true });
-    }
-
+    reconnectAttempts.delete(tid);
+    sendFailCounts.delete(tid);
+    sessionData.set(tid, { status: 'UNLINKED', qr: null });
+    try { fs.rmSync(authDir(tid), { recursive: true, force: true }); } catch { }
     res.json({ success: true });
 });
 
-const PORT = process.env.PORT || 3001;
-app.listen(PORT, () => {
-    console.log(`🚀 Smart Baileys WhatsApp Engine running on port ${PORT} (Lock-Fixed)`);
+// 5) HEALTH
+app.get('/health', (_req, res) => {
+    let connected = 0;
+    for (const [tid] of sockets) if (isSocketAlive(sockets.get(tid))) connected++;
+    res.json({ ok: true, sessions: sockets.size, connected, uptime: process.uptime() });
 });
+
+const PORT = process.env.PORT || 3001;
+app.listen(PORT, () => console.log(`🚀 Baileys WhatsApp Engine (fresh) running on port ${PORT}`));

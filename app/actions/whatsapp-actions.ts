@@ -6,8 +6,7 @@ import { revalidatePath } from "next/cache";
 import { getTemplateVariableCounts } from "../../lib/whatsapp-utils";
 import mysql from 'mysql2/promise';
 import { eventQueue } from "../../lib/queue";
-import { getWaEngineUrl, getWaProvider, sendUnofficial } from "@/lib/wa-engine";
-import { wapptwoStart, wapptwoStatus, wapptwoLogout } from "@/lib/wa-wapptwo";
+import { getWaEngineUrl, sendUnofficial } from "@/lib/wa-engine";
 
 /**
  * 1. EXECUTE: Sends the WhatsApp message.
@@ -79,7 +78,7 @@ export async function handleAutomatedWhatsApp(
             rawText += `\n\n_${dbFooter.text}_`;
           }
 
-          // 5. Fire to the tenant's chosen provider (baileys / whatsmeow / wapptwo)
+          // 5. Fire via the unofficial engine (Baileys)
           const send = await sendUnofficial(tenant.id, cleanPhone, rawText);
 
           if (send.ok) {
@@ -1201,7 +1200,6 @@ export async function dispatchWhatsApp(
 export async function startWhatsAppEngine(tenantId: number | string) {
   await requireWriteAccess();
   try {
-    if ((await getWaProvider(tenantId)) === "wapptwo") return await wapptwoStart(tenantId);
     const engineUrl = await getWaEngineUrl(tenantId);
     const response = await fetch(`${engineUrl}/api/whatsapp/start`, {
       method: "POST",
@@ -1222,7 +1220,6 @@ export async function startWhatsAppEngine(tenantId: number | string) {
 export async function disconnectWhatsAppEngine(tenantId: number | string) {
   await requireWriteAccess();
   try {
-    if ((await getWaProvider(tenantId)) === "wapptwo") return await wapptwoLogout(tenantId);
     const engineUrl = await getWaEngineUrl(tenantId);
     const response = await fetch(`${engineUrl}/api/whatsapp/disconnect`, {
       method: "POST",
@@ -1242,7 +1239,6 @@ export async function disconnectWhatsAppEngine(tenantId: number | string) {
 
 export async function getWhatsAppEngineStatus(tenantId: number | string) {
   try {
-    if ((await getWaProvider(tenantId)) === "wapptwo") return await wapptwoStatus(tenantId);
     const engineUrl = await getWaEngineUrl(tenantId);
     const response = await fetch(`${engineUrl}/api/whatsapp/status/${tenantId}`, {
       method: "GET",

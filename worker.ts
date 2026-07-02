@@ -8,7 +8,6 @@ import cron from "node-cron";
 import { launchCampaignAction } from "./app/actions/campaign-actions";
 import { compileWhatsAppMessage, getTemplateVariableMap } from "./lib/whatsapp-utils";
 import { uwaSendQueue } from "./lib/queue";
-import { wapptwoSend } from "./lib/wa-wapptwo";
 
 const prisma = new PrismaClient();
 
@@ -35,10 +34,7 @@ console.log("🚀 Worker Started [v3-DICT-FIRST]: Listening for Automation Event
 // On a flaky session that ack can time out (HTTP 502 { pending:true }) even though
 // a retry moments later — on a freshly reconnected socket — succeeds. So we retry
 // transient failures here instead of immediately writing a hard "Failed" log.
-const WA_ENGINE_URLS: Record<string, string> = {
-    baileys: process.env.BAILEYS_ENGINE_URL || "http://127.0.0.1:3001",
-    whatsmeow: process.env.WHATSMEOW_ENGINE_URL || "http://127.0.0.1:3002",
-};
+const BAILEYS_ENGINE_URL = process.env.BAILEYS_ENGINE_URL || "http://127.0.0.1:3001";
 
 function isRetryableEngineFailure(status: number, result: any): boolean {
     // 463 reach-out timelock: retrying DEEPENS the lock — never retry.
@@ -61,33 +57,20 @@ async function sendUnofficialWA(
     const delayMs = opts.delayMs ?? 3000;
     let last: { ok: boolean; result: any; status: number } = { ok: false, result: { error: "Native Engine Error" }, status: 0 };
 
-    // Determine provider once. wapptwo is a remote API (different shape); baileys/
-    // whatsmeow share the local-engine /api/whatsapp/send contract.
-    let provider = "baileys";
-    try {
-        const rows: any[] = await prisma.$queryRawUnsafe(`SELECT wa_unofficial_provider FROM tenant WHERE id = ? LIMIT 1`, Number(tenantId));
-        const pv = rows?.[0]?.wa_unofficial_provider;
-        provider = pv === "whatsmeow" ? "whatsmeow" : pv === "wapptwo" ? "wapptwo" : "baileys";
-    } catch { /* default baileys */ }
-    const engineSendUrl = provider === "wapptwo" ? null : `${WA_ENGINE_URLS[provider]}/api/whatsapp/send`;
+    // Single engine now: Baileys (local /api/whatsapp/send contract).
+    const engineSendUrl = `${BAILEYS_ENGINE_URL}/api/whatsapp/send`;
 
     for (let i = 0; i < attempts; i++) {
         if (i > 0) await new Promise(r => setTimeout(r, delayMs));
         try {
-            let result: any, status: number;
-            if (provider === "wapptwo") {
-                const r = await wapptwoSend(tenantId, to, message);
-                result = r.result; status = r.status;
-                if (r.ok) return { ok: true, result, status, attempts: i + 1 };
-            } else {
-                const res = await fetch(engineSendUrl!, {
-                    method: "POST",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({ tenantId: String(tenantId), to, message })
-                });
-                result = await res.json().catch(() => ({})); status = res.status;
-                if (res.ok && result.success) return { ok: true, result, status, attempts: i + 1 };
-            }
+            const res = await fetch(engineSendUrl, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ tenantId: String(tenantId), to, message })
+            });
+            const result: any = await res.json().catch(() => ({}));
+            const status: number = res.status;
+            if (res.ok && result.success) return { ok: true, result, status, attempts: i + 1 };
             last = { ok: false, result, status };
             if (!isRetryableEngineFailure(status, result)) break; // definitive failure — stop
             console.warn(`[U-WA] Tenant ${tenantId} send attempt ${i + 1}/${attempts} failed (retryable): ${result?.error}`);

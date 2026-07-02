@@ -731,3 +731,34 @@ export async function fetchAllClientContacts(clientId: string | number) {
     return { success: false, error: e.message || "Failed to fetch contacts.", data: [] };
   }
 }
+
+// ============================================================================
+// WELLZONE ID — inline-editable per-client id stored on the tenant row.
+// Raw SQL so it works without regenerating the Prisma client.
+// ============================================================================
+export async function getWellzoneIds(): Promise<Record<number, string>> {
+  try {
+    const rows = await prisma.$queryRawUnsafe<{ id: number; wellzone_id: string | null }[]>(
+      `SELECT id, wellzone_id FROM tenant WHERE wellzone_id IS NOT NULL AND wellzone_id <> ''`
+    );
+    const map: Record<number, string> = {};
+    for (const r of rows) if (r.wellzone_id) map[Number(r.id)] = r.wellzone_id;
+    return map;
+  } catch {
+    return {};
+  }
+}
+
+export async function setWellzoneId(clientId: number | string, value: string) {
+  await requireWriteAccess();
+  try {
+    await prisma.$executeRawUnsafe(
+      `UPDATE tenant SET wellzone_id = ? WHERE id = ?`,
+      value.trim() || null,
+      Number(clientId)
+    );
+    return { success: true };
+  } catch (e: any) {
+    return { success: false, error: e.message };
+  }
+}

@@ -1,35 +1,16 @@
 "use server"
 
 import { prisma } from "@/lib/prisma";
-import { getWaEngineUrl, setWaProvider, getWaProvider, sendUnofficial, type WaProvider } from "@/lib/wa-engine";
-import { getWapptwoCreds, setWapptwoCreds, wapptwoStart, wapptwoStatus, wapptwoLogout } from "@/lib/wa-wapptwo";
+import { getWaEngineUrl, sendUnofficial, type WaProvider } from "@/lib/wa-engine";
 
-// Let the UI read/set which engine (baileys | whatsmeow | wapptwo) a client uses.
-export async function getUnofficialProvider(tenantId: number | string): Promise<WaProvider> {
-  return getWaProvider(tenantId);
+// Unofficial WhatsApp runs on a single engine now (Baileys). These are kept as
+// no-op/constant shims so existing UI callers keep working.
+export async function getUnofficialProvider(_tenantId: number | string): Promise<WaProvider> {
+  return "baileys";
 }
 
-export async function setUnofficialProvider(tenantId: number | string, provider: WaProvider) {
-  try {
-    await setWaProvider(tenantId, provider);
-    return { success: true, provider };
-  } catch (error: any) {
-    return { success: false, error: error.message };
-  }
-}
-
-// wapptwo per-client credentials (instance_id + access_token).
-export async function getUnofficialWapptwoCreds(tenantId: number | string) {
-  return getWapptwoCreds(tenantId);
-}
-
-export async function setUnofficialWapptwoCreds(tenantId: number | string, instanceId: string, token: string) {
-  try {
-    await setWapptwoCreds(tenantId, instanceId, token);
-    return { success: true };
-  } catch (error: any) {
-    return { success: false, error: error.message };
-  }
+export async function setUnofficialProvider(_tenantId: number | string, _provider: WaProvider) {
+  return { success: true, provider: "baileys" as WaProvider };
 }
 
 // Per-client U-WA send pacing (seconds between messages). Default 120.
@@ -131,7 +112,7 @@ export async function sendUnofficialMessage(tenantId: number, chatId: number, ph
       throw new Error("Missing required fields to send message.");
     }
 
-    // 1. Send via the tenant's chosen provider (baileys / whatsmeow / wapptwo)
+    // 1. Send via the unofficial engine (Baileys)
     const send = await sendUnofficial(tenantId, phone, text);
     if (!send.ok) {
       throw new Error(send.error || "Failed to send message via engine.");
@@ -166,7 +147,6 @@ export async function sendUnofficialMessage(tenantId: number, chatId: number, ph
 
 export async function startWhatsAppEngine(tenantId: number | string) {
   try {
-    if ((await getWaProvider(tenantId)) === "wapptwo") return await wapptwoStart(tenantId);
     const engineUrl = await getWaEngineUrl(tenantId);
     const response = await fetch(`${engineUrl}/api/whatsapp/start`, {
       method: "POST",
@@ -186,7 +166,6 @@ export async function startWhatsAppEngine(tenantId: number | string) {
 
 export async function getWhatsAppEngineStatus(tenantId: number | string) {
   try {
-    if ((await getWaProvider(tenantId)) === "wapptwo") return await wapptwoStatus(tenantId);
     const engineUrl = await getWaEngineUrl(tenantId);
     const response = await fetch(`${engineUrl}/api/whatsapp/status/${tenantId}`, {
       method: "GET",
@@ -204,7 +183,6 @@ export async function getWhatsAppEngineStatus(tenantId: number | string) {
 
 export async function disconnectWhatsAppEngine(tenantId: number | string) {
   try {
-    if ((await getWaProvider(tenantId)) === "wapptwo") return await wapptwoLogout(tenantId);
     const engineUrl = await getWaEngineUrl(tenantId);
     const response = await fetch(`${engineUrl}/api/whatsapp/disconnect`, {
       method: "POST",

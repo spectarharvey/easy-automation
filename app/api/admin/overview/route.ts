@@ -11,9 +11,21 @@ import { prisma } from "@/lib/prisma";
 //         GET /api/admin/overview?section=errors       → one section
 //         GET /api/admin/overview?date=2026-06-11       → scope date-based sections
 //         GET /api/admin/overview?section=sent_today&date=2026-06-10
+//         GET /api/admin/overview?wellzone_id=WZ123     → only that Wellzone client
 //
 // SECTIONS: summary | new_clients | missing_connection | sent_today |
-//           errors | unofficial_status | (default = all)
+//           errors | unofficial_status | client_report | (default = all)
+//
+// WELLZONE: every client/tenant record carries a `wellzone_id` field (from
+// tenant.wellzone_id; client.id === tenant.id). Pass ?wellzone_id=<id> to scope
+// the ENTIRE response to the client(s) mapped to that Wellzone ID.
+//
+// CLIENT REPORT: ?section=client_report (or any ?wellzone_id= request) returns a
+// full per-client snapshot keyed by wellzone_id — channel toggles (O-WA/U-WA/
+// SMS/Email), O-WA config + webhook + last sent/error, U-WA connection + number,
+// CRM token + link, and fired/sent/failed + last message + last error + by-date.
+// It is NOT in the default "everything" response (too large for ~1400 clients);
+// request it explicitly or pass ?wellzone_id=.
 // ──────────────────────────────────────────────────────────────────────────
 
 export const dynamic = "force-dynamic";
@@ -48,6 +60,25 @@ function extractPhone(dataStr: any): string {
     }
 }
 
+// Wellzone ID lives on tenant.wellzone_id (added via raw SQL, so it's NOT on the
+// Prisma model — must be read with raw SQL). Returns { [tenantId]: wellzoneId }.
+// client.id === tenant.id, so the same map keys both clients and tenants.
+type WellzoneMap = Record<number, string>;
+async function getWellzoneMap(): Promise<WellzoneMap> {
+    try {
+        const rows = await prisma.$queryRawUnsafe<{ id: number; wellzone_id: string | null }[]>(
+            `SELECT id, wellzone_id FROM tenant WHERE wellzone_id IS NOT NULL AND wellzone_id <> ''`
+        );
+        const map: WellzoneMap = {};
+        for (const r of rows) if (r.wellzone_id) map[Number(r.id)] = r.wellzone_id;
+        return map;
+    } catch {
+        return {};
+    }
+}
+const wzId = (wz: WellzoneMap, id: number | string | null | undefined): string | null =>
+    id == null ? null : (wz[Number(id)] ?? null);
+
 // Resolve a date scope. Defaults to "today" in server time.
 function resolveDateRange(dateParam: string | null) {
     const base = dateParam ? new Date(dateParam + "T00:00:00") : new Date();
@@ -65,12 +96,13 @@ function dayBounds(d: Date) {
 
 // ── SECTION BUILDERS ──────────────────────────────────────────────────────
 
-async function buildNewClients(range: { start: Date; end: Date }) {
+async function buildNewClients(range: { start: Date; end: Date }, wz: WellzoneMap, filterIds: Set<number> | null) {
     // All clients, plus a date-scoped subset of ones joined in the range.
-    const all = await prisma.client.findMany({
+    const raw = await prisma.client.findMany({
         orderBy: { doj: "desc" },
         include: { branches: true },
     });
+    const all = filterIds ? raw.filter((c) => filterIds.has(c.id)) : raw;
 
     const inRange = all.filter(
         (c) => c.doj >= range.start && c.doj <= range.end
@@ -88,6 +120,7 @@ async function buildNewClients(range: { start: Date; end: Date }) {
         added_in_selected_date: inRange.length,
         added_in_selected_date_list: inRange.map((c) => ({
             id: c.id,
+            wellzone_id: wzId(wz, c.id),
             name: c.name,
             email: c.email,
             phone: c.cont,
@@ -101,12 +134,13 @@ async function buildNewClients(range: { start: Date; end: Date }) {
     };
 }
 
-async function buildMissingConnection() {
+async function buildMissingConnection(wz: WellzoneMap, filterIds: Set<number> | null) {
     // A client is "not connected" when it has no client_branches row,
     // because the CRM handshake token lives on client_branches.token.
-    const clients = await prisma.client.findMany({
+    const raw = await prisma.client.findMany({
         include: { branches: { select: { id: true, token: true, website_url: true } } },
     });
+    const clients = filterIds ? raw.filter((c) => filterIds.has(c.id)) : raw;
 
     const noBranch = clients.filter((c) => c.branches.length === 0);
     const noToken = clients.filter(
@@ -117,22 +151,23 @@ async function buildMissingConnection() {
         no_connection_count: noBranch.length,
         no_token_count: noToken.length,
         clients_without_connection: noBranch.map((c) => ({
-            id: c.id, name: c.name, email: c.email, phone: c.cont,
+            id: c.id, wellzone_id: wzId(wz, c.id), name: c.name, email: c.email, phone: c.cont,
             business_type: c.business_type, joined_at: c.doj,
             reason: "No branch connected — CRM handshake never completed.",
         })),
         clients_without_token: noToken.map((c) => ({
-            id: c.id, name: c.name, email: c.email,
+            id: c.id, wellzone_id: wzId(wz, c.id), name: c.name, email: c.email,
             branches: c.branches.length,
             reason: "Branch exists but token is empty.",
         })),
     };
 }
 
-async function buildSentToday(range: { start: Date; end: Date; label: string }) {
+async function buildSentToday(range: { start: Date; end: Date; label: string }, wz: WellzoneMap, filterIds: Set<number> | null) {
+    const tenantFilter = filterIds ? { tenant_id: { in: [...filterIds] } } : {};
     // Automation/single sends (automation_log) + bulk sends (campaign_log).
     const autoLogs = await prisma.automation_log.findMany({
-        where: { created_at: { gte: range.start, lte: range.end } },
+        where: { created_at: { gte: range.start, lte: range.end }, ...tenantFilter },
         orderBy: { created_at: "desc" },
         include: {
             rule: { select: { event_type: true, template_name: true, email_template_name: true, sms_template_name: true } },
@@ -141,14 +176,14 @@ async function buildSentToday(range: { start: Date; end: Date; label: string }) 
     });
 
     const campaignLogs = await prisma.campaign_log.findMany({
-        where: { created_at: { gte: range.start, lte: range.end } },
+        where: { created_at: { gte: range.start, lte: range.end }, ...tenantFilter },
         orderBy: { created_at: "desc" },
     });
 
     // Per-client tally
     const perClient: Record<string, any> = {};
-    const bump = (key: string, name: string, channel: string, ok: boolean) => {
-        if (!perClient[key]) perClient[key] = { client: name, total: 0, sent: 0, failed: 0, by_channel: {} as Record<string, number> };
+    const bump = (key: string, tenantId: number, name: string, channel: string, ok: boolean) => {
+        if (!perClient[key]) perClient[key] = { tenant_id: tenantId, wellzone_id: wzId(wz, tenantId), client: name, total: 0, sent: 0, failed: 0, by_channel: {} as Record<string, number> };
         const c = perClient[key];
         c.total++; ok ? c.sent++ : c.failed++;
         c.by_channel[channel] = (c.by_channel[channel] || 0) + 1;
@@ -158,11 +193,12 @@ async function buildSentToday(range: { start: Date; end: Date; label: string }) 
         const ch = channelOf(l.status);
         const ok = !isError(l.status);
         const biz = l.event?.business_name || `Tenant #${l.tenant_id}`;
-        bump(String(l.tenant_id), biz, ch, ok);
+        bump(String(l.tenant_id), l.tenant_id, biz, ch, ok);
         return {
             id: l.id,
             time: l.created_at,
             tenant_id: l.tenant_id,
+            wellzone_id: wzId(wz, l.tenant_id),
             business_name: l.event?.business_name || null,
             channel: ch,
             event_type: l.rule?.event_type || "Unknown",
@@ -176,11 +212,12 @@ async function buildSentToday(range: { start: Date; end: Date; label: string }) 
 
     const campaignDetailed = campaignLogs.map((l) => {
         const ok = !isError(l.status);
-        bump(`camp-${l.tenant_id}`, l.group_name || `Tenant #${l.tenant_id}`, "Campaign", ok);
+        bump(`camp-${l.tenant_id}`, l.tenant_id, l.group_name || `Tenant #${l.tenant_id}`, "Campaign", ok);
         return {
             id: `camp-${l.id}`,
             time: l.created_at,
             tenant_id: l.tenant_id,
+            wellzone_id: wzId(wz, l.tenant_id),
             business_name: l.group_name,
             channel: "Campaign",
             event_type: "Bulk Campaign",
@@ -204,9 +241,10 @@ async function buildSentToday(range: { start: Date; end: Date; label: string }) 
     };
 }
 
-async function buildErrors(range: { start: Date; end: Date; label: string }) {
+async function buildErrors(range: { start: Date; end: Date; label: string }, wz: WellzoneMap, filterIds: Set<number> | null) {
+    const tenantFilter = filterIds ? { tenant_id: { in: [...filterIds] } } : {};
     const logs = await prisma.automation_log.findMany({
-        where: { created_at: { gte: range.start, lte: range.end } },
+        where: { created_at: { gte: range.start, lte: range.end }, ...tenantFilter },
         orderBy: { created_at: "desc" },
         include: {
             rule: { select: { event_type: true, template_name: true } },
@@ -238,6 +276,7 @@ async function buildErrors(range: { start: Date; end: Date; label: string }) {
             id: l.id,
             time: l.created_at,
             tenant_id: l.tenant_id,
+            wellzone_id: wzId(wz, l.tenant_id),
             business_name: l.event?.business_name || null,
             channel: channelOf(l.status),
             event_type: l.rule?.event_type || "Unknown",
@@ -248,14 +287,15 @@ async function buildErrors(range: { start: Date; end: Date; label: string }) {
     };
 }
 
-async function buildUnofficialStatus() {
+async function buildUnofficialStatus(wz: WellzoneMap, filterIds: Set<number> | null) {
     // U-WA status lives on tenant.wa_unofficial_status.
     // NOTE: clients are matched to tenants by id here. For tenants where
     // client.id === tenant.id this is exact; if your data diverges, swap this
     // join for your real client→tenant link.
-    const tenants = await prisma.tenant.findMany({
+    const raw = await prisma.tenant.findMany({
         select: { id: true, business_name: true, wa_unofficial_status: true, wa_unofficial_number: true },
     });
+    const tenants = filterIds ? raw.filter((t) => filterIds.has(t.id)) : raw;
 
     const buckets: Record<string, any[]> = { CONNECTED: [], QR_READY: [], INITIALIZING: [], UNLINKED: [], ERROR: [], OTHER: [] };
     for (const t of tenants) {
@@ -263,6 +303,7 @@ async function buildUnofficialStatus() {
         const target = buckets[s] ? s : "OTHER";
         buckets[target].push({
             tenant_id: t.id,
+            wellzone_id: wzId(wz, t.id),
             business_name: t.business_name,
             number: t.wa_unofficial_number || null,
             status: t.wa_unofficial_status || "UNLINKED",
@@ -280,6 +321,134 @@ async function buildUnofficialStatus() {
     };
 }
 
+// Full per-client operational report, keyed by Wellzone ID. One object per
+// client with: channel toggles on/off, O-WA config + webhook + last sent/error,
+// U-WA connection status + number, CRM token + link, and message stats for the
+// selected date (fired vs sent vs failed, last message, last error, by-date).
+async function buildClientReport(range: { start: Date; end: Date; label: string }, wz: WellzoneMap, filterIds: Set<number> | null) {
+    const tenantFilter = filterIds ? { tenant_id: { in: [...filterIds] } } : {};
+
+    // Tenant-side signals (U-WA status, Meta/O-WA config, delivery-status webhook flag).
+    // meta_token is TEXT — don't ship it; just report whether it's set.
+    const tRows = await prisma.$queryRawUnsafe<any[]>(
+        `SELECT id, wa_unofficial_status, wa_unofficial_number, phone_number_id, waba_id,
+                supports_message_status,
+                (meta_token IS NOT NULL AND meta_token <> '') AS has_meta_token
+         FROM tenant`
+    );
+    const tById: Record<number, any> = {};
+    for (const t of tRows) tById[Number(t.id)] = t;
+    const truthy = (v: any) => v === true || v === "1" || Number(v) === 1;
+
+    // Clients with channel toggles, last O-WA send/error, and their CRM branches (token + link).
+    const clientsRaw = await prisma.client.findMany({
+        include: { branches: { select: { token: true, website_url: true } } },
+    });
+    const clients = filterIds ? clientsRaw.filter((c) => filterIds.has(c.id)) : clientsRaw;
+
+    // Messages in the selected date range (automation + campaign), newest first.
+    const autoLogs = await prisma.automation_log.findMany({
+        where: { created_at: { gte: range.start, lte: range.end }, ...tenantFilter },
+        orderBy: { created_at: "desc" },
+        include: { rule: { select: { event_type: true, template_name: true, email_template_name: true, sms_template_name: true } } } as any,
+    });
+    const campLogs = await prisma.campaign_log.findMany({
+        where: { created_at: { gte: range.start, lte: range.end }, ...tenantFilter },
+        orderBy: { created_at: "desc" },
+    });
+
+    // Unify both log sources into per-tenant stats.
+    const agg: Record<number, any> = {};
+    const touch = (tid: number) => {
+        if (!agg[tid]) agg[tid] = { fired: 0, sent: 0, failed: 0, byDate: {} as Record<string, any>, last_message: null as any, last_error: null as any };
+        return agg[tid];
+    };
+    const record = (tid: number, time: Date, channel: string, template: string | null, status: string, ok: boolean) => {
+        const a = touch(tid);
+        a.fired++; ok ? a.sent++ : a.failed++;
+        const dk = new Date(time).toISOString().slice(0, 10);
+        if (!a.byDate[dk]) a.byDate[dk] = { date: dk, fired: 0, sent: 0, failed: 0 };
+        a.byDate[dk].fired++; ok ? a.byDate[dk].sent++ : a.byDate[dk].failed++;
+        // logs are desc, so the first one we see per tenant is the most recent
+        if (!a.last_message) a.last_message = { time, channel, template, status, ok };
+        if (!a.last_error && !ok) a.last_error = { time, channel, error: status };
+    };
+    for (const l of autoLogs as any[]) {
+        record(l.tenant_id, l.created_at, channelOf(l.status),
+            l.rule?.template_name || l.rule?.email_template_name || l.rule?.sms_template_name || null,
+            cleanStatus(l.status), !isError(l.status));
+    }
+    for (const l of campLogs) {
+        record(l.tenant_id, l.created_at, "Campaign", l.template_name, cleanStatus(l.status), !isError(l.status));
+    }
+
+    const report = clients.map((c) => {
+        const t = tById[c.id] || {};
+        const a = agg[c.id];
+        const branch = c.branches[0];
+        const uwaStatus = (t.wa_unofficial_status || "UNLINKED").toString().toUpperCase();
+        return {
+            client_id: c.id,
+            tenant_id: c.id,
+            wellzone_id: wzId(wz, c.id),
+            name: c.name,
+            business_type: c.business_type,
+            active: !!c.active,
+            // which channels are toggled ON for this client
+            channels_enabled: {
+                official_wa: !!c.whatsapp_active,
+                unofficial_wa: !!c.unofficial_wa_active,
+                sms: !!c.sms_active,
+                email: !!c.email_active,
+            },
+            official_wa: {
+                enabled: !!c.whatsapp_active,
+                platform: c.official_platform || null,          // META / AOC
+                connected: truthy(t.has_meta_token) && !!t.phone_number_id, // Meta creds configured
+                webhook_status_enabled: truthy(t.supports_message_status),  // delivery-status callbacks on
+                phone_number_id: t.phone_number_id || null,
+                last_sent_at: c.last_official_sent_at,
+                last_error: c.last_official_error || null,
+                last_error_at: c.last_official_error_at,
+            },
+            unofficial_wa: {
+                enabled: !!c.unofficial_wa_active,
+                status: t.wa_unofficial_status || "UNLINKED",
+                connected: uwaStatus === "CONNECTED",
+                number: t.wa_unofficial_number || null,
+            },
+            crm: {
+                token_generated: c.branches.some((b) => !!b.token),
+                branches: c.branches.length,
+                link: branch?.website_url || null,
+                link_present: !!branch?.website_url,   // note: presence only, not a live reachability check
+            },
+            messages: {
+                date_scope: range.label,
+                fired: a?.fired || 0,      // total attempts logged
+                sent: a?.sent || 0,        // succeeded
+                failed: a?.failed || 0,
+                last_message: a?.last_message || null,
+                last_error: a?.last_error || null,
+                by_date: a ? Object.values(a.byDate).sort((x: any, y: any) => (x.date < y.date ? 1 : -1)) : [],
+            },
+        };
+    });
+
+    // Clients with a Wellzone ID first, then busiest first.
+    report.sort((x, y) => {
+        if (!!x.wellzone_id !== !!y.wellzone_id) return x.wellzone_id ? -1 : 1;
+        return (y.messages.fired || 0) - (x.messages.fired || 0);
+    });
+
+    return {
+        date_scope: range.label,
+        total_clients: report.length,
+        with_wellzone_id: report.filter((r) => r.wellzone_id).length,
+        clients: report,
+    };
+}
+
 // ── ROUTE HANDLER ─────────────────────────────────────────────────────────
 export async function GET(req: NextRequest) {
     // auth
@@ -293,24 +462,47 @@ export async function GET(req: NextRequest) {
         const section = searchParams.get("section");
         const range = resolveDateRange(searchParams.get("date"));
 
+        // Wellzone map + optional ?wellzone_id= filter. Every record is tagged
+        // with its wellzone_id; if a filter is passed, scope the whole response
+        // to the client(s) mapped to that Wellzone ID.
+        const wz = await getWellzoneMap();
+        const wzFilterParam = searchParams.get("wellzone_id");
+        const filterIds: Set<number> | null = wzFilterParam
+            ? new Set(
+                Object.entries(wz)
+                    .filter(([, v]) => v === wzFilterParam)
+                    .map(([id]) => Number(id))
+            )
+            : null;
+
         const out: any = {
             success: true,
             generated_at: new Date().toISOString(),
             date_scope: range.label,
+            wellzone_id_filter: wzFilterParam || null,
+            wellzone_matched_tenants: filterIds ? [...filterIds] : null,
         };
 
         const want = (s: string) => !section || section === s;
 
-        if (want("new_clients")) out.new_clients = await buildNewClients(range);
-        if (want("missing_connection")) out.missing_connection = await buildMissingConnection();
-        if (want("sent_today")) out.sent_today = await buildSentToday(range);
-        if (want("errors")) out.errors = await buildErrors(range);
-        if (want("unofficial_status")) out.unofficial_status = await buildUnofficialStatus();
+        if (want("new_clients")) out.new_clients = await buildNewClients(range, wz, filterIds);
+        if (want("missing_connection")) out.missing_connection = await buildMissingConnection(wz, filterIds);
+        if (want("sent_today")) out.sent_today = await buildSentToday(range, wz, filterIds);
+        if (want("errors")) out.errors = await buildErrors(range, wz, filterIds);
+        if (want("unofficial_status")) out.unofficial_status = await buildUnofficialStatus(wz, filterIds);
+
+        // Full per-client report — excluded from the default "everything" response
+        // (heavy for ~1400 clients). Built when explicitly asked, or whenever a
+        // wellzone_id filter is present (then it's scoped to that client).
+        if (section === "client_report" || wzFilterParam) {
+            out.client_report = await buildClientReport(range, wz, filterIds);
+        }
 
         // lightweight summary always included
         if (want("summary") || !section) {
             out.summary = {
                 date_scope: range.label,
+                wellzone_id_filter: wzFilterParam || null,
                 new_clients_today: out.new_clients?.added_in_selected_date,
                 clients_without_connection: out.missing_connection?.no_connection_count,
                 messages_sent_today: out.sent_today?.total_sent,

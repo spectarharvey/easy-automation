@@ -41,13 +41,9 @@ import {
 } from "../../../../actions/whatsapp-actions";
 
 import {
-  getUnofficialProvider,
-  setUnofficialProvider,
   getUnofficialTimelock,
   getUnofficialDelay,
-  setUnofficialDelay,
-  getUnofficialWapptwoCreds,
-  setUnofficialWapptwoCreds
+  setUnofficialDelay
 } from "../../../../actions/unofficial-wa-actions";
 
 import {
@@ -2843,12 +2839,6 @@ function UnofficialWhatsAppSettings({
   const [qrCodeUrl, setQrCodeUrl] = useState<string | null>(null);
   const [connectedNumber, setConnectedNumber] = useState<string | null>(initialNumber || null);
   const [isDisconnecting, setIsDisconnecting] = useState(false);
-  // Which engine this client links through: baileys (Node), whatsmeow (Go), or wapptwo (hosted API).
-  const [provider, setProvider] = useState<"baileys" | "whatsmeow" | "wapptwo">("baileys");
-  // wapptwo per-client credentials (entered here — provisioned on the wapptwo server).
-  const [wapptwoInstance, setWapptwoInstance] = useState("");
-  const [wapptwoToken, setWapptwoToken] = useState("");
-  const [savingWapptwo, setSavingWapptwo] = useState(false);
   // Reach-out timelock (463) status for this number.
   const [timelock, setTimelock] = useState<{ locked: boolean; until: string | null }>({ locked: false, until: null });
   // Per-client send pacing (seconds between U-WA messages).
@@ -2858,19 +2848,9 @@ function UnofficialWhatsAppSettings({
   const isMounted = useRef(true);
 
   useEffect(() => {
-    getUnofficialProvider(clientId).then((p) => { if (p) setProvider(p as "baileys" | "whatsmeow" | "wapptwo"); }).catch(() => {});
     getUnofficialTimelock(clientId).then(setTimelock).catch(() => {});
     getUnofficialDelay(clientId).then((d) => { if (typeof d === "number") setDelay(d); }).catch(() => {});
-    getUnofficialWapptwoCreds(clientId).then((c) => { if (c) { setWapptwoInstance(c.instanceId || ""); setWapptwoToken(c.token || ""); } }).catch(() => {});
   }, [clientId]);
-
-  const handleSaveWapptwo = async () => {
-    setSavingWapptwo(true);
-    const r = await setUnofficialWapptwoCreds(clientId, wapptwoInstance, wapptwoToken);
-    setSavingWapptwo(false);
-    if (r?.success) toast.success("wapptwo credentials saved. Generate the QR to link.");
-    else toast.error(r?.error || "Failed to save credentials");
-  };
 
   const handleSaveDelay = async () => {
     setSavingDelay(true);
@@ -2878,22 +2858,6 @@ function UnofficialWhatsAppSettings({
     setSavingDelay(false);
     if (r?.success && typeof r.seconds === "number") { setDelay(r.seconds); toast.success(`Send pacing set to ${r.seconds}s between messages.`); }
     else toast.error((r as any)?.error || "Failed to save delay");
-  };
-
-  const handleProviderChange = async (next: "baileys" | "whatsmeow" | "wapptwo") => {
-    if (next === provider) return;
-    if (waStatus === "CONNECTED") {
-      toast.error("Disconnect the current device before switching engine.");
-      return;
-    }
-    setProvider(next);
-    stopPolling();
-    setWaStatus("UNLINKED");
-    setQrCodeUrl(null);
-    const r = await setUnofficialProvider(clientId, next);
-    const label = next === "whatsmeow" ? "WhatsApp Web (whatsmeow)" : next === "wapptwo" ? "wapptwo (hosted API)" : "Baileys";
-    if (r?.success) toast.success(`Engine set to ${label}. ${next === "wapptwo" ? "Enter the Instance ID & Token, then generate the QR." : "Generate a new QR to link."}`);
-    else toast.error(r?.error || "Failed to switch engine");
   };
 
   const fetchEngineStatus = async () => {
@@ -3029,68 +2993,6 @@ function UnofficialWhatsAppSettings({
       <p className="text-sm text-slate-500 mb-4">
         Link your personal or business phone to send automated messages without Meta's official API.
       </p>
-
-      {/* Engine selector: Baileys (default) vs whatsmeow (Go). Switching is allowed
-          only while not connected; it resets the QR so you re-link on the new engine. */}
-      <div className="mb-5">
-        <div className="text-[11px] font-semibold text-slate-500 uppercase tracking-wide mb-1.5">Connection Engine</div>
-        <div className="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-1 gap-1">
-          {([
-            { key: "baileys", label: "Baileys (Default)" },
-            { key: "whatsmeow", label: "WhatsApp Web (whatsmeow)" },
-            { key: "wapptwo", label: "wapptwo (API)" },
-          ] as const).map((opt) => (
-            <button
-              key={opt.key}
-              type="button"
-              onClick={() => handleProviderChange(opt.key)}
-              disabled={waStatus === "CONNECTED"}
-              className={`px-3 py-1.5 rounded-md text-xs font-semibold transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${
-                provider === opt.key ? "bg-blue-600 text-white shadow-sm" : "text-slate-600 hover:bg-white"
-              }`}
-            >
-              {opt.label}
-            </button>
-          ))}
-        </div>
-        {waStatus === "CONNECTED" && (
-          <div className="text-[11px] text-slate-400 mt-1.5">Disconnect the device to switch engine.</div>
-        )}
-
-        {/* wapptwo credentials — required for the hosted-API provider */}
-        {provider === "wapptwo" && (
-          <div className="mt-3 rounded-lg border border-slate-200 bg-slate-50 p-3">
-            <div className="text-[11px] font-semibold text-slate-500 uppercase tracking-wide mb-2">wapptwo Credentials</div>
-            <div className="flex flex-col gap-2">
-              <input
-                type="text"
-                placeholder="Instance ID"
-                value={wapptwoInstance}
-                onChange={(e) => setWapptwoInstance(e.target.value)}
-                className="border border-slate-300 rounded-md px-3 py-1.5 text-sm outline-none focus:border-blue-500"
-              />
-              <input
-                type="text"
-                placeholder="Access Token"
-                value={wapptwoToken}
-                onChange={(e) => setWapptwoToken(e.target.value)}
-                className="border border-slate-300 rounded-md px-3 py-1.5 text-sm outline-none focus:border-blue-500"
-              />
-              <button
-                type="button"
-                onClick={handleSaveWapptwo}
-                disabled={savingWapptwo}
-                className="self-start bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold px-3 py-1.5 rounded-md disabled:opacity-50"
-              >
-                {savingWapptwo ? "Saving…" : "Save credentials"}
-              </button>
-            </div>
-            <div className="text-[11px] text-slate-400 mt-2">
-              Provision the instance on your wapptwo server, paste its Instance ID & Access Token here, then click “Generate QR Code to Link”.
-            </div>
-          </div>
-        )}
-      </div>
 
       {/* Send pacing — space out this client's unofficial messages to avoid bans/463 */}
       <div className="mb-5">

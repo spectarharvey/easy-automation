@@ -3,33 +3,16 @@
 import { useState, useEffect } from "react";
 import IntegratedWhatsAppPanel from "./WhatsAppWebPanel"; // Ensure this matches your file name
 import { QrCode, Loader2, AlertTriangle, X } from "lucide-react";
-import { startWhatsAppEngine, getWhatsAppEngineStatus, disconnectWhatsAppEngine, getUnofficialProvider, setUnofficialProvider } from "../actions/unofficial-wa-actions";
+import { startWhatsAppEngine, getWhatsAppEngineStatus, disconnectWhatsAppEngine } from "../actions/unofficial-wa-actions";
 import { toast } from "sonner";
 
 export default function ClientWhatsAppSetup({ tenantId }: { tenantId: number }) {
   const [status, setStatus] = useState<"UNLINKED" | "INITIALIZING" | "QR_READY" | "CONNECTED" | "ERROR" | "LOADING">("LOADING");
   const [qrCodeUrl, setQrCodeUrl] = useState<string | null>(null);
   const [showQrModal, setShowQrModal] = useState(false);
-  // Which engine this client links through: baileys (Node, default) or whatsmeow (Go).
-  const [provider, setProvider] = useState<"baileys" | "whatsmeow">("baileys");
-
-  useEffect(() => {
-    getUnofficialProvider(tenantId).then((p) => { if (p) setProvider(p as "baileys" | "whatsmeow"); }).catch(() => {});
-  }, [tenantId]);
-
-  // Switch engine (only when not connected). Saves the choice, then regenerates a
-  // fresh QR on the newly-selected engine so the code shown matches the engine.
-  const handleSwitchEngine = async (next: "baileys" | "whatsmeow") => {
-    if (next === provider) return;
-    if (status === "CONNECTED") { toast.error("Disconnect the device first to switch engine."); return; }
-    setProvider(next);
-    setQrCodeUrl(null);
-    const r = await setUnofficialProvider(tenantId, next);
-    if (!r?.success) { toast.error(r?.error || "Failed to switch engine"); return; }
-    toast.success(`Engine set to ${next === "whatsmeow" ? "WhatsApp Web (whatsmeow)" : "Baileys"}`);
-    setStatus("INITIALIZING");
-    await startWhatsAppEngine(tenantId); // regenerate QR on the new engine
-  };
+  // Risk consent — the QR is hidden until the client explicitly accepts the
+  // unofficial-WhatsApp disclaimer (ban/suspension is at their own risk).
+  const [consent, setConsent] = useState(false);
 
   useEffect(() => {
     const pollStatus = async () => {
@@ -43,7 +26,7 @@ export default function ClientWhatsAppSetup({ tenantId }: { tenantId: number }) 
         if (newStatus === "QR_READY" && data.qr) setShowQrModal(true);
 
         // Auto-close the modal if it successfully connects
-        if (newStatus === "CONNECTED") setShowQrModal(false);
+        if (newStatus === "CONNECTED") { setShowQrModal(false); setConsent(false); }
       } catch {
         setStatus("UNLINKED");
       }
@@ -55,6 +38,7 @@ export default function ClientWhatsAppSetup({ tenantId }: { tenantId: number }) 
   }, [tenantId]);
 
   const handleStartLinking = async () => {
+    setConsent(false); // require fresh acceptance every time the modal opens
     setShowQrModal(true);
     setStatus("INITIALIZING");
     await startWhatsAppEngine(tenantId);
@@ -152,8 +136,8 @@ export default function ClientWhatsAppSetup({ tenantId }: { tenantId: number }) 
       {showQrModal && status !== "CONNECTED" && (
         <div className="absolute inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm animate-in fade-in p-4">
           <div className="bg-[#1c2b33] p-8 rounded-2xl shadow-2xl border border-[#222e35] text-center max-w-lg w-full relative">
-            <button 
-              onClick={() => setShowQrModal(false)} 
+            <button
+              onClick={() => { setShowQrModal(false); setConsent(false); }}
               className="absolute top-4 right-4 text-[#8696a0] hover:text-white transition-colors"
             >
               <X size={20} />
@@ -165,28 +149,6 @@ export default function ClientWhatsAppSetup({ tenantId }: { tenantId: number }) 
             <p className="text-[#8696a0] mb-4 text-sm">
               Scan this code to enable the Unofficial Web Engine alongside your Official API.
             </p>
-
-            {/* 🟢 Engine selector — differentiate which engine the QR belongs to */}
-            <div className="mb-4">
-              <div className="text-[11px] font-semibold text-[#8696a0] uppercase tracking-wide mb-1.5">Connection Engine</div>
-              <div className="inline-flex rounded-lg border border-[#222e35] bg-[#2a3942] p-1 gap-1">
-                {([
-                  { key: "baileys", label: "Baileys (Default)" },
-                  { key: "whatsmeow", label: "WhatsApp Web (whatsmeow)" },
-                ] as const).map((opt) => (
-                  <button
-                    key={opt.key}
-                    type="button"
-                    onClick={() => handleSwitchEngine(opt.key)}
-                    className={`px-3 py-1.5 rounded-md text-xs font-semibold transition-colors ${
-                      provider === opt.key ? "bg-[#00a884] text-[#111b21]" : "text-[#8696a0] hover:text-white"
-                    }`}
-                  >
-                    {opt.label}
-                  </button>
-                ))}
-              </div>
-            </div>
 
             <div className="bg-[#2a1616] border border-[#ef4444]/40 p-4 rounded-xl mb-6 text-left shadow-sm">
               <div className="flex items-start gap-3">
@@ -202,11 +164,49 @@ export default function ClientWhatsAppSetup({ tenantId }: { tenantId: number }) 
               </div>
             </div>
 
+            {/* ⚠️ BAN-RISK DISCLAIMER — must be accepted before the QR is revealed */}
+            <div className="bg-[#2a2015] border border-[#facc15]/40 p-4 rounded-xl mb-4 text-left shadow-sm">
+              <div className="flex items-start gap-3">
+                <AlertTriangle className="text-[#facc15] shrink-0 mt-0.5" size={18} />
+                <p className="text-[13px] text-[#facc15]/90 leading-relaxed">
+                  Easy Software shall not be held responsible for any WhatsApp account being
+                  blocked, suspended, or banned while using unofficial WhatsApp platforms. Such
+                  actions are determined solely by WhatsApp based on its policies and terms of
+                  service and are beyond our control. By continuing, you use this unofficial
+                  integration entirely at your own risk.
+                </p>
+              </div>
+            </div>
+
+            {/* ✅ CONSENT — QR stays hidden until this is checked */}
+            <label className="flex items-start gap-3 mb-6 text-left cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={consent}
+                onChange={(e) => setConsent(e.target.checked)}
+                className="mt-0.5 w-4 h-4 accent-[#00a884] cursor-pointer"
+              />
+              <span className="text-[13px] text-[#e9edef] leading-relaxed">
+                I have read and understood the above. I agree to use the unofficial WhatsApp
+                engine <strong>at my own risk</strong> and accept that Easy Software is not
+                responsible for any account ban, block, or suspension.
+              </span>
+            </label>
+
+            {!consent ? (
+              <div className="bg-[#2a3942] p-6 rounded-xl border border-dashed border-[#374045] min-h-[260px] flex flex-col items-center justify-center shadow-inner text-center">
+                <AlertTriangle className="text-[#8696a0] mb-3" size={28} />
+                <p className="text-[#8696a0] text-sm">
+                  Please check the box above to accept the disclaimer.<br />
+                  The QR code will appear here once you agree.
+                </p>
+              </div>
+            ) : (
             <div className="bg-[#2a3942] p-6 rounded-xl border border-[#222e35] min-h-[260px] flex flex-col items-center justify-center shadow-inner">
               {status === "INITIALIZING" && (
                 <div className="flex flex-col items-center">
                   <Loader2 className="w-10 h-10 animate-spin text-[#00a884] mb-4" />
-                  <p className="text-[#e9edef] font-medium text-sm">Waking up {provider === "whatsmeow" ? "WhatsApp Web (whatsmeow)" : "Node (Baileys)"} engine...</p>
+                  <p className="text-[#e9edef] font-medium text-sm">Waking up WhatsApp engine...</p>
                 </div>
               )}
               
@@ -235,6 +235,7 @@ export default function ClientWhatsAppSetup({ tenantId }: { tenantId: number }) 
                 </div>
               )}
             </div>
+            )}
           </div>
         </div>
       )}

@@ -11,7 +11,7 @@ const nextConfig = {
     serverComponentsExternalPackages: ["bullmq", "ioredis"],
     cpus: 1,
     workerThreads: false,
-    memoryBasedWorkersCount: true,
+    memoryBasedWorkersCount: false,
     // Allow larger uploads through Server Actions (Meta media: images 5MB,
     // video/audio 16MB, documents up to 100MB). Default is only 1MB, which made
     // any image >1MB fail with an undefined result during template creation.
