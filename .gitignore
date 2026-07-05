@@ -74,3 +74,7 @@ db-backups/
 scripts/.db-backup.cnf
 scratch/
 .well-known/
+master-clients-export.sql
+asd.sql
+master-clients-sql/
+.stackpost-port-backup/

@@ -3,7 +3,7 @@
 import { useState, useEffect } from "react";
 import IntegratedWhatsAppPanel from "./WhatsAppWebPanel"; // Ensure this matches your file name
 import { QrCode, Loader2, AlertTriangle, X } from "lucide-react";
-import { startWhatsAppEngine, getWhatsAppEngineStatus, disconnectWhatsAppEngine } from "../actions/unofficial-wa-actions";
+import { startWhatsAppEngine, getWhatsAppEngineStatus, disconnectWhatsAppEngine, getStackpostInfo, saveStackpostCreds, disconnectStackpost, getStackpostStatus } from "../actions/unofficial-wa-actions";
 import { toast } from "sonner";
 
 export default function ClientWhatsAppSetup({ tenantId }: { tenantId: number }) {
@@ -13,6 +13,68 @@ export default function ClientWhatsAppSetup({ tenantId }: { tenantId: number }) 
   // Risk consent — the QR is hidden until the client explicitly accepts the
   // unofficial-WhatsApp disclaimer (ban/suspension is at their own risk).
   const [consent, setConsent] = useState(false);
+
+  // ── Stackpost (wapptwo) provider — QR-less connect via Instance ID + Access Token ──
+  const [spOpen, setSpOpen] = useState(false);
+  const [spInstance, setSpInstance] = useState("");
+  const [spToken, setSpToken] = useState("");
+  const [spConnected, setSpConnected] = useState(false); // "using stackpost" (creds saved)
+  const [spSaving, setSpSaving] = useState(false);
+  const [spLoggedIn, setSpLoggedIn] = useState(false);   // instance actually logged in on the gateway
+  const [spQr, setSpQr] = useState<string | null>(null);
+  const [spConsent, setSpConsent] = useState(false);     // ban-risk consent required before using stackpost
+  const [spLocked, setSpLocked] = useState(false);       // fields read-only when prefilled from saved keys
+
+  // Poll the real gateway state while using Stackpost; show a QR when logged out.
+  useEffect(() => {
+    if (!spConnected) { setSpLoggedIn(false); setSpQr(null); return; }
+    let alive = true;
+    const poll = async () => {
+      try {
+        const r: any = await getStackpostStatus(tenantId);
+        if (!alive || !r?.success) return;
+        setSpLoggedIn(!!r.connected);
+        setSpQr(r.connected ? null : (r.qr || null));
+        if (r.connected) setStatus("CONNECTED");
+      } catch {}
+    };
+    poll();
+    const iv = setInterval(poll, 6000);
+    return () => { alive = false; clearInterval(iv); };
+  }, [spConnected, tenantId]);
+
+  useEffect(() => {
+    getStackpostInfo(tenantId).then((r: any) => {
+      if (r?.success) {
+        setSpConnected(!!r.connected);
+        setSpInstance(r.instanceId || "");
+        setSpToken(r.accessToken || "");
+        setSpLocked(!!r.instanceId);
+        if (r.connected || r.instanceId) setSpOpen(true);
+      }
+    }).catch(() => {});
+  }, [tenantId]);
+
+  const handleSaveStackpost = async () => {
+    if (!spInstance.trim() || !spToken.trim()) { toast.error("Enter both Instance ID and Access Token."); return; }
+    setSpSaving(true);
+    try {
+      const r: any = await saveStackpostCreds(tenantId, spInstance.trim(), spToken.trim());
+      if (r?.success) { setSpConnected(true); setStatus("CONNECTED"); toast.success(r.message || "Connected via Stackpost!"); }
+      else toast.error(r?.error || "Failed to connect via Stackpost.");
+    } catch (e: any) { toast.error(e?.message || "Failed to connect."); }
+    finally { setSpSaving(false); }
+  };
+
+  const handleDisconnectStackpost = async () => {
+    if (!confirm("Disconnect Stackpost? Your Instance ID & Access Token stay saved so you can reconnect in one click.")) return;
+    try {
+      await disconnectStackpost(tenantId);
+      // keep spInstance / spToken prefilled so reconnecting needs no re-typing
+      setSpConnected(false); setSpLoggedIn(false); setSpQr(null); setStatus("UNLINKED"); setSpOpen(true);
+      toast.success("Disconnected — keys kept. Click Connect to reconnect.");
+    } catch { toast.error("Failed to disconnect Stackpost."); }
+  };
 
   useEffect(() => {
     const pollStatus = async () => {
@@ -31,7 +93,7 @@ export default function ClientWhatsAppSetup({ tenantId }: { tenantId: number }) 
         setStatus("UNLINKED");
       }
     };
-    
+
     pollStatus();
     const interval = setInterval(pollStatus, 3000);
     return () => clearInterval(interval);
@@ -49,7 +111,7 @@ export default function ClientWhatsAppSetup({ tenantId }: { tenantId: number }) 
     if (!confirm("This will clear the corrupted session from the server. Continue?")) return;
     setStatus("LOADING");
     try {
-      await disconnectWhatsAppEngine(tenantId); 
+      await disconnectWhatsAppEngine(tenantId);
       setStatus("UNLINKED");
       setQrCodeUrl(null);
       setShowQrModal(false);
@@ -77,11 +139,11 @@ export default function ClientWhatsAppSetup({ tenantId }: { tenantId: number }) 
         <div className="bg-[#2a2015] border-b border-[#facc15]/30 px-4 py-2 flex items-center justify-between shrink-0 z-20">
           <div className="flex items-center gap-2 text-[#facc15] text-[13px] font-medium">
             <AlertTriangle size={16} />
-            {status === "ERROR" 
-              ? "WhatsApp Web Engine is stuck in an Error state for this client." 
+            {status === "ERROR"
+              ? "WhatsApp Web Engine is stuck in an Error state for this client."
               : "WhatsApp Web Engine is disconnected. You can currently only send/receive via the Official Meta API."}
           </div>
-          
+
           <div className="flex items-center gap-2">
             {/* 🟢 FORCE RESET BUTTON (Shows if stuck in Error, Initializing, or QR Ready) */}
             {(status === "ERROR" || status === "INITIALIZING" || status === "QR_READY") && (
@@ -116,9 +178,82 @@ export default function ClientWhatsAppSetup({ tenantId }: { tenantId: number }) 
         </div>
       )}
 
+      {/* 🟦 STACKPOST (API) PROVIDER — QR-less connect via Instance ID + Access Token */}
+      <div className="bg-[#101d25] border-b border-[#222e35] px-4 py-3 shrink-0 z-20">
+        <div className="flex items-center justify-between">
+          <div className="text-[13px] font-semibold text-[#8696a0] flex items-center gap-2">
+            <span className={`w-2 h-2 rounded-full ${spConnected ? "bg-[#00a884]" : "bg-[#8696a0]"}`}></span>
+            Stackpost API {spConnected ? (spLoggedIn ? "· Connected" : "· Scan QR to log in") : "· connect with your Instance ID + Access Token"}
+          </div>
+          <button onClick={() => setSpOpen(v => !v)} className="text-[12px] text-[#00a884] hover:underline font-semibold">
+            {spOpen ? "Hide" : (spConnected ? "Manage" : "Use Stackpost instead")}
+          </button>
+        </div>
+
+        {spOpen && (
+          <div className="mt-3 grid gap-2 max-w-xl">
+            {spConnected ? (
+              spLoggedIn ? (
+                <div className="flex items-center justify-between bg-[#182b23] border border-[#00a884]/30 rounded-lg px-3 py-2">
+                  <div className="text-[12px] text-[#00a884]">Connected via Stackpost — instance <b>{spInstance}</b></div>
+                  <button onClick={handleDisconnectStackpost} className="text-[12px] text-red-400 hover:text-red-300 font-bold">Disconnect</button>
+                </div>
+              ) : (
+                <div className="bg-[#1c2b33] border border-[#facc15]/30 rounded-lg p-3 flex flex-col items-center">
+                  <p className="text-[12px] text-[#facc15] mb-2 font-semibold text-center">
+                    Stackpost instance <b>{spInstance}</b> is logged out — scan to reconnect (same instance &amp; token):
+                  </p>
+                  {spQr ? (
+                    <img src={spQr.startsWith("data:") ? spQr : `data:image/png;base64,${spQr}`} alt="Stackpost QR" className="w-52 h-52 bg-white p-2 rounded-lg" />
+                  ) : (
+                    <div className="w-52 h-52 flex items-center justify-center text-[#8696a0] text-[12px] border border-dashed border-[#374045] rounded-lg">Generating QR…</div>
+                  )}
+                  <button onClick={handleDisconnectStackpost} className="mt-3 text-[12px] text-red-400 hover:text-red-300 font-bold">Disconnect / change keys</button>
+                </div>
+              )
+            ) : (
+              <>
+                <label className="flex items-start gap-2 cursor-pointer select-none">
+                  <input type="checkbox" checked={spConsent} onChange={(e) => setSpConsent(e.target.checked)} className="mt-0.5 w-3.5 h-3.5 accent-[#00a884] cursor-pointer shrink-0" />
+                  <span className="text-[11px] text-[#facc15]/90 leading-relaxed">
+                    Stackpost is an <b>unofficial</b> WhatsApp method. Easy Software is not responsible for any account ban, block, or suspension — you use it entirely <b>at your own risk</b>.
+                  </span>
+                </label>
+                {spConsent ? (
+                  <>
+                    {spLocked && (
+                      <div className="text-[11px] text-emerald-400">✓ Saved keys loaded (read-only). <button type="button" onClick={() => { setSpLocked(false); setSpInstance(""); setSpToken(""); }} className="text-[#00a884] underline font-semibold">Change keys</button></div>
+                    )}
+                    <input
+                      value={spInstance} onChange={e => setSpInstance(e.target.value)} readOnly={spLocked}
+                      placeholder="Instance ID (e.g. 6685640DD324)"
+                      className={`bg-[#2a3942] text-[#e9edef] text-[13px] px-3 py-2 rounded-lg border border-[#374045] focus:border-[#00a884] outline-none ${spLocked ? "opacity-70 cursor-default" : ""}`}
+                    />
+                    <input
+                      value={spToken} onChange={e => setSpToken(e.target.value)} readOnly={spLocked}
+                      placeholder="Access Token (e.g. 9250yKPgQz)"
+                      className={`bg-[#2a3942] text-[#e9edef] text-[13px] px-3 py-2 rounded-lg border border-[#374045] focus:border-[#00a884] outline-none ${spLocked ? "opacity-70 cursor-default" : ""}`}
+                    />
+                    <button
+                      onClick={handleSaveStackpost} disabled={spSaving}
+                      className="bg-[#00a884] hover:bg-[#00d998] text-[#111b21] font-bold text-[13px] px-4 py-2 rounded-lg disabled:opacity-50 transition-colors"
+                    >
+                      {spSaving ? "Verifying…" : "Connect via Stackpost"}
+                    </button>
+                    <p className="text-[11px] text-[#8696a0]">Paste the Instance ID &amp; Access Token from your Stackpost dashboard. If that instance isn't logged in, a <b>QR to scan appears here right after you connect</b>.</p>
+                  </>
+                ) : (
+                  <p className="text-[11px] text-[#8696a0]">Check the box above to accept the disclaimer, then enter your Stackpost keys.</p>
+                )}
+              </>
+            )}
+          </div>
+        )}
+      </div>
+
       {/* 🟢 ALWAYS RENDER THE MAIN PANEL */}
       <div className="flex-1 overflow-hidden relative z-10">
-        <IntegratedWhatsAppPanel 
+        <IntegratedWhatsAppPanel
           tenantId={tenantId}
           unofficialEngineStatus={
             status === "CONNECTED" ? "connected" :
@@ -209,25 +344,25 @@ export default function ClientWhatsAppSetup({ tenantId }: { tenantId: number }) 
                   <p className="text-[#e9edef] font-medium text-sm">Waking up WhatsApp engine...</p>
                 </div>
               )}
-              
+
               {status === "QR_READY" && qrCodeUrl && (
                 <div className="flex flex-col items-center animate-in zoom-in">
                   <div className="bg-white p-3 rounded-xl shadow-lg mb-4">
-                    <img 
-                      src={qrCodeUrl.startsWith('data:') ? qrCodeUrl : qrCodeUrl.startsWith('http') ? qrCodeUrl : `data:image/png;base64,${qrCodeUrl}`} 
-                      alt="WhatsApp QR Code" 
-                      className="w-56 h-56" 
+                    <img
+                      src={qrCodeUrl.startsWith('data:') ? qrCodeUrl : qrCodeUrl.startsWith('http') ? qrCodeUrl : `data:image/png;base64,${qrCodeUrl}`}
+                      alt="WhatsApp QR Code"
+                      className="w-56 h-56"
                     />
                   </div>
                   <p className="text-[#00a884] text-xs font-bold animate-pulse">Open WhatsApp and scan!</p>
                 </div>
               )}
-              
+
               {status === "ERROR" && (
                 <div className="flex flex-col items-center text-[#f15c6d]">
                   <p className="mb-4 text-sm">Failed to connect to engine. Ensure your Node server is running.</p>
-                  <button 
-                    onClick={handleStartLinking} 
+                  <button
+                    onClick={handleStartLinking}
                     className="bg-[#2a3942] hover:bg-[#374045] border border-[#f15c6d] text-[#f15c6d] px-4 py-2 rounded-lg text-sm transition-colors"
                   >
                     Retry Connection

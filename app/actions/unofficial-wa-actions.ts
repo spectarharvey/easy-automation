@@ -1,7 +1,7 @@
 "use server"
 
 import { prisma } from "@/lib/prisma";
-import { getWaEngineUrl, sendUnofficial, type WaProvider } from "@/lib/wa-engine";
+import { getWaEngineUrl, sendUnofficial, getUnofficialRouting, validateStackpost, getStackpostInstance, getStackpostQrCode, type WaProvider } from "@/lib/wa-engine";
 
 // Unofficial WhatsApp runs on a single engine now (Baileys). These are kept as
 // no-op/constant shims so existing UI callers keep working.
@@ -62,12 +62,12 @@ export async function getUnofficialChats(tenantId: number) {
   try {
     const chats = await prisma.wa_chat.findMany({
       where: { tenant_id: Number(tenantId) },
-      include: { 
+      include: {
         // Grab the single most recent message to show as a preview in the sidebar
-        messages: { 
-          take: 1, 
-          orderBy: { created_at: 'desc' } 
-        } 
+        messages: {
+          take: 1,
+          orderBy: { created_at: 'desc' }
+        }
       },
       orderBy: { updated_at: 'desc' } // Most recently active chats at the top
     });
@@ -166,16 +166,30 @@ export async function startWhatsAppEngine(tenantId: number | string) {
 
 export async function getWhatsAppEngineStatus(tenantId: number | string) {
   try {
+    const routing = await getUnofficialRouting(tenantId);
+
+    // Stackpost: return the DB status (kept in sync by getStackpostStatus polling).
+    // Don't hit the gateway here — keep this poll cheap.
+    if (routing.provider === "stackpost") {
+      const hasCreds = !!(routing.instanceId && routing.accessToken);
+      const rows = await prisma.$queryRawUnsafe<any[]>(
+        `SELECT wa_unofficial_status AS s FROM tenant WHERE id = ? LIMIT 1`, Number(tenantId)
+      );
+      const s = rows?.[0]?.s || (hasCreds ? "QR_READY" : "UNLINKED");
+      return { status: s, qr: null, provider: "stackpost" };
+    }
+
     const engineUrl = await getWaEngineUrl(tenantId);
     const response = await fetch(`${engineUrl}/api/whatsapp/status/${tenantId}`, {
       method: "GET",
       // Important: Tell Next.js not to cache this, so we get real-time QR updates!
       cache: 'no-store'
     });
-    
-    if (!response.ok) return { status: 'UNLINKED', qr: null };
-    
-    return await response.json();
+
+    if (!response.ok) return { status: 'UNLINKED', qr: null, provider: "baileys" };
+
+    const data = await response.json();
+    return { ...data, provider: "baileys" };
   } catch (error) {
     return { status: 'UNLINKED', qr: null };
   }
@@ -197,5 +211,100 @@ export async function disconnectWhatsAppEngine(tenantId: number | string) {
   } catch (error: any) {
     console.error("Failed to disconnect engine from Next.js:", error.message);
     return { success: false, error: "Failed to connect to WhatsApp Engine on the server." };
+  }
+}
+
+// ============================================================================
+// 5. STACKPOST (wapptwo gateway) PROVIDER — QR-less: the client enters an
+//    Instance ID + Access Token instead of scanning a QR. Once saved (and
+//    verified against the gateway), the tenant is CONNECTED and all unofficial
+//    sends route through Stackpost automatically (see lib/wa-engine sendUnofficial).
+// ============================================================================
+export async function getStackpostInfo(tenantId: number | string) {
+  try {
+    const routing = await getUnofficialRouting(tenantId);
+    return {
+      success: true,
+      provider: routing.provider,
+      instanceId: routing.instanceId || "",
+      accessToken: routing.accessToken || "",
+      connected: routing.provider === "stackpost" && !!(routing.instanceId && routing.accessToken),
+    };
+  } catch (error: any) {
+    return { success: false, error: error.message };
+  }
+}
+
+export async function saveStackpostCreds(tenantId: number | string, instanceId: string, accessToken: string) {
+  try {
+    const id = Number(tenantId);
+    const iid = String(instanceId || "").trim();
+    const tok = String(accessToken || "").trim();
+    if (!iid || !tok) return { success: false, error: "Instance ID and Access Token are both required." };
+
+    // Verify credentials against the gateway (/instance) before committing.
+    const inst = await getStackpostInstance(iid, tok);
+    if (inst.authFailed) return { success: false, error: "Invalid Instance ID / Access Token." };
+    if (!inst.ok && inst.error) return { success: false, error: inst.error };
+
+    const status = inst.connected ? "CONNECTED" : "QR_READY";
+    await prisma.$executeRawUnsafe(
+      `UPDATE tenant SET wa_unofficial_provider = 'stackpost', wa_wapptwo_instance_id = ?, wa_wapptwo_token = ?,
+         wa_unofficial_status = ?, wa_unofficial_number = ? WHERE id = ?`,
+      iid, tok, status, iid, id
+    );
+    return {
+      success: true,
+      connected: inst.connected,
+      message: inst.connected
+        ? "Connected via Stackpost. Messages will send through this instance."
+        : "Saved. This instance isn't logged in yet — scan the QR to log in.",
+    };
+  } catch (error: any) {
+    return { success: false, error: error.message };
+  }
+}
+
+// Live status + QR for a stackpost tenant. Reconciles the DB status to the real
+// gateway state each poll, and hands back a fresh QR when the instance is logged out.
+export async function getStackpostStatus(tenantId: number | string) {
+  try {
+    const routing = await getUnofficialRouting(tenantId);
+    if (routing.provider !== "stackpost" || !routing.instanceId || !routing.accessToken) {
+      return { success: true, provider: routing.provider, hasCreds: false, connected: false, qr: null };
+    }
+    const inst = await getStackpostInstance(routing.instanceId, routing.accessToken);
+    if (inst.connected) {
+      await prisma.$executeRawUnsafe(
+        `UPDATE tenant SET wa_unofficial_status = 'CONNECTED' WHERE id = ? AND wa_unofficial_status <> 'CONNECTED'`,
+        Number(tenantId)
+      );
+      return { success: true, provider: "stackpost", hasCreds: true, connected: true, qr: null, instanceId: routing.instanceId, profile: inst.profile };
+    }
+    // Logged out / pending — reflect that and return a fresh QR to (re)login.
+    await prisma.$executeRawUnsafe(
+      `UPDATE tenant SET wa_unofficial_status = 'QR_READY' WHERE id = ? AND wa_unofficial_status = 'CONNECTED'`,
+      Number(tenantId)
+    );
+    const qrRes = await getStackpostQrCode(routing.instanceId, routing.accessToken);
+    return { success: true, provider: "stackpost", hasCreds: true, connected: false, qr: qrRes.qr || null, instanceId: routing.instanceId, state: inst.state };
+  } catch (error: any) {
+    return { success: false, error: error.message };
+  }
+}
+
+export async function disconnectStackpost(tenantId: number | string) {
+  try {
+    const id = Number(tenantId);
+    // KEEP wa_wapptwo_instance_id + token so the client can reconnect in one click
+    // without re-typing — only switch the active provider off stackpost.
+    await prisma.$executeRawUnsafe(
+      `UPDATE tenant SET wa_unofficial_provider = 'baileys',
+         wa_unofficial_status = 'UNLINKED', wa_unofficial_number = NULL WHERE id = ?`,
+      id
+    );
+    return { success: true };
+  } catch (error: any) {
+    return { success: false, error: error.message };
   }
 }

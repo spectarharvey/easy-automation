@@ -8,6 +8,7 @@ import cron from "node-cron";
 import { launchCampaignAction } from "./app/actions/campaign-actions";
 import { compileWhatsAppMessage, getTemplateVariableMap } from "./lib/whatsapp-utils";
 import { uwaSendQueue } from "./lib/queue";
+import { getUnofficialRouting, sendViaStackpost } from "./lib/wa-engine";
 
 const prisma = new PrismaClient();
 
@@ -57,12 +58,27 @@ async function sendUnofficialWA(
     const delayMs = opts.delayMs ?? 3000;
     let last: { ok: boolean; result: any; status: number } = { ok: false, result: { error: "Native Engine Error" }, status: 0 };
 
-    // Single engine now: Baileys (local /api/whatsapp/send contract).
+    // Route by the tenant's unofficial provider (baileys local engine vs stackpost gateway).
+    const routing = await getUnofficialRouting(tenantId);
     const engineSendUrl = `${BAILEYS_ENGINE_URL}/api/whatsapp/send`;
 
     for (let i = 0; i < attempts; i++) {
         if (i > 0) await new Promise(r => setTimeout(r, delayMs));
         try {
+            // ── STACKPOST (wapptwo HTTP gateway) ──
+            if (routing.provider === "stackpost") {
+                if (!routing.instanceId || !routing.accessToken) {
+                    return { ok: false, result: { error: "Stackpost selected but Instance ID / Access Token not set." }, status: 0, attempts: i + 1 };
+                }
+                const r = await sendViaStackpost(routing.instanceId, routing.accessToken, to, message);
+                if (r.ok) return { ok: true, result: { success: true, wamid: r.wamid }, status: r.status, attempts: i + 1 };
+                last = { ok: false, result: { error: r.error, code: r.code, pending: r.pending }, status: r.status };
+                if (!r.pending) break; // SESSION_INITIALIZING is transient → retry; anything else → stop
+                console.warn(`[U-WA][stackpost] Tenant ${tenantId} attempt ${i + 1}/${attempts}: ${r.error}`);
+                continue;
+            }
+
+            // ── BAILEYS (local engine, /api/whatsapp/send) ──
             const res = await fetch(engineSendUrl, {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },

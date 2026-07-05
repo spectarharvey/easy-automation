@@ -43,7 +43,11 @@ import {
 import {
   getUnofficialTimelock,
   getUnofficialDelay,
-  setUnofficialDelay
+  setUnofficialDelay,
+  getStackpostInfo,
+  saveStackpostCreds,
+  disconnectStackpost,
+  getStackpostStatus
 } from "../../../../actions/unofficial-wa-actions";
 
 import {
@@ -2844,12 +2848,31 @@ function UnofficialWhatsAppSettings({
   // Per-client send pacing (seconds between U-WA messages).
   const [delay, setDelay] = useState<number>(120);
   const [savingDelay, setSavingDelay] = useState(false);
+  // Stackpost (wapptwo) provider — QR-less connect via Instance ID + Access Token.
+  const [spOpen, setSpOpen] = useState(false);
+  const [spInstance, setSpInstance] = useState("");
+  const [spToken, setSpToken] = useState("");
+  const [spConnected, setSpConnected] = useState(false); // "using stackpost" (creds saved)
+  const [spSaving, setSpSaving] = useState(false);
+  const [spLoggedIn, setSpLoggedIn] = useState(false);   // instance actually logged in on the gateway
+  const [spQr, setSpQr] = useState<string | null>(null);
+  const [spConsent, setSpConsent] = useState(false);     // ban-risk consent required before using stackpost
+  const [spLocked, setSpLocked] = useState(false);       // fields read-only when prefilled from saved keys
   const pollingRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const isMounted = useRef(true);
 
   useEffect(() => {
     getUnofficialTimelock(clientId).then(setTimelock).catch(() => {});
     getUnofficialDelay(clientId).then((d) => { if (typeof d === "number") setDelay(d); }).catch(() => {});
+    getStackpostInfo(clientId).then((r: any) => {
+      if (r?.success) {
+        setSpConnected(!!r.connected);
+        setSpInstance(r.instanceId || "");
+        setSpToken(r.accessToken || "");
+        setSpLocked(!!r.instanceId);
+        if (r.connected || r.instanceId) setSpOpen(true);
+      }
+    }).catch(() => {});
   }, [clientId]);
 
   const handleSaveDelay = async () => {
@@ -2859,6 +2882,43 @@ function UnofficialWhatsAppSettings({
     if (r?.success && typeof r.seconds === "number") { setDelay(r.seconds); toast.success(`Send pacing set to ${r.seconds}s between messages.`); }
     else toast.error((r as any)?.error || "Failed to save delay");
   };
+
+  const handleSaveStackpost = async () => {
+    if (!spInstance.trim() || !spToken.trim()) { toast.error("Enter both Instance ID and Access Token."); return; }
+    setSpSaving(true);
+    try {
+      const r: any = await saveStackpostCreds(clientId, spInstance.trim(), spToken.trim());
+      if (r?.success) { setSpConnected(true); toast.success(r.message || "Connected via Stackpost!"); }
+      else toast.error(r?.error || "Failed to connect via Stackpost.");
+    } finally { setSpSaving(false); }
+  };
+
+  const handleDisconnectStackpost = async () => {
+    if (!confirm("Disconnect Stackpost? Your Instance ID & Access Token stay saved so you can reconnect in one click.")) return;
+    try {
+      await disconnectStackpost(clientId);
+      // keep spInstance / spToken prefilled so reconnecting needs no re-typing
+      setSpConnected(false); setSpLoggedIn(false); setSpQr(null); setSpOpen(true);
+      toast.success("Disconnected — keys kept. Click Connect to reconnect.");
+    } catch { toast.error("Failed to disconnect Stackpost."); }
+  };
+
+  // Poll the real gateway state while using Stackpost; show a QR when logged out.
+  useEffect(() => {
+    if (!spConnected) { setSpLoggedIn(false); setSpQr(null); return; }
+    let alive = true;
+    const poll = async () => {
+      try {
+        const r: any = await getStackpostStatus(clientId);
+        if (!alive || !r?.success) return;
+        setSpLoggedIn(!!r.connected);
+        setSpQr(r.connected ? null : (r.qr || null));
+      } catch {}
+    };
+    poll();
+    const iv = setInterval(poll, 6000);
+    return () => { alive = false; clearInterval(iv); };
+  }, [spConnected, clientId]);
 
   const fetchEngineStatus = async () => {
     const res = await fetch(`/api/wa-engine/status?tenantId=${clientId}`, {
@@ -3021,6 +3081,67 @@ function UnofficialWhatsAppSettings({
         </div>
       </div>
 
+      {/* 🟦 STACKPOST (API) PROVIDER — QR-less connect via Instance ID + Access Token */}
+      <div className="mb-5 rounded-lg border border-slate-200 bg-slate-50 px-4 py-3">
+        <div className="flex items-center justify-between">
+          <div className="text-[13px] font-semibold text-slate-700 flex items-center gap-2">
+            <span className={`w-2 h-2 rounded-full ${spConnected ? "bg-green-500" : "bg-slate-400"}`}></span>
+            Stackpost API {spConnected ? (spLoggedIn ? "· Connected" : "· Scan QR to log in") : "· connect with your Instance ID + Access Token"}
+          </div>
+          <button type="button" onClick={() => setSpOpen((v) => !v)} className="text-[12px] text-blue-600 hover:underline font-semibold">
+            {spOpen ? "Hide" : (spConnected ? "Manage" : "Use Stackpost instead")}
+          </button>
+        </div>
+        {spOpen && (
+          <div className="mt-3 grid gap-2 max-w-md">
+            {spConnected ? (
+              spLoggedIn ? (
+                <div className="flex items-center justify-between bg-green-50 border border-green-200 rounded-lg px-3 py-2">
+                  <div className="text-[12px] text-green-700">Connected via Stackpost — instance <b>{spInstance}</b></div>
+                  <button type="button" onClick={handleDisconnectStackpost} className="text-[12px] text-red-600 hover:text-red-700 font-bold">Disconnect</button>
+                </div>
+              ) : (
+                <div className="bg-amber-50 border border-amber-200 rounded-lg p-3 flex flex-col items-center">
+                  <p className="text-[12px] text-amber-700 mb-2 font-semibold text-center">
+                    Stackpost instance <b>{spInstance}</b> is logged out — scan to reconnect (same instance &amp; token):
+                  </p>
+                  {spQr ? (
+                    <img src={spQr.startsWith("data:") ? spQr : `data:image/png;base64,${spQr}`} alt="Stackpost QR" className="w-52 h-52 bg-white p-2 rounded-lg border" />
+                  ) : (
+                    <div className="w-52 h-52 flex items-center justify-center text-slate-400 text-[12px] border border-dashed border-slate-300 rounded-lg">Generating QR…</div>
+                  )}
+                  <button type="button" onClick={handleDisconnectStackpost} className="mt-3 text-[12px] text-red-600 hover:text-red-700 font-bold">Disconnect / change keys</button>
+                </div>
+              )
+            ) : (
+              <>
+                <label className="flex items-start gap-2 cursor-pointer select-none">
+                  <input type="checkbox" checked={spConsent} onChange={(e) => setSpConsent(e.target.checked)} className="mt-0.5 w-3.5 h-3.5 accent-blue-600 cursor-pointer shrink-0" />
+                  <span className="text-[11px] text-amber-700 leading-relaxed">
+                    Stackpost is an <b>unofficial</b> WhatsApp method. Easy Software is not responsible for any account ban, block, or suspension — used entirely <b>at your own risk</b>.
+                  </span>
+                </label>
+                {spConsent ? (
+                  <>
+                    {spLocked && (
+                      <div className="text-[11px] text-emerald-600">✓ Saved keys loaded (read-only). <button type="button" onClick={() => { setSpLocked(false); setSpInstance(""); setSpToken(""); }} className="text-blue-600 underline font-semibold">Change keys</button></div>
+                    )}
+                    <input value={spInstance} onChange={(e) => setSpInstance(e.target.value)} readOnly={spLocked} placeholder="Instance ID (e.g. 6685640DD324)" className={`border border-slate-300 rounded-md px-3 py-1.5 text-sm outline-none focus:border-blue-500 ${spLocked ? "bg-slate-100 text-slate-500" : ""}`} />
+                    <input value={spToken} onChange={(e) => setSpToken(e.target.value)} readOnly={spLocked} placeholder="Access Token (e.g. 9250yKPgQz)" className={`border border-slate-300 rounded-md px-3 py-1.5 text-sm outline-none focus:border-blue-500 ${spLocked ? "bg-slate-100 text-slate-500" : ""}`} />
+                    <button type="button" onClick={handleSaveStackpost} disabled={spSaving} className="bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold px-4 py-1.5 rounded-md disabled:opacity-50 w-fit">
+                      {spSaving ? "Verifying…" : "Connect via Stackpost"}
+                    </button>
+                    <p className="text-[11px] text-slate-400">Paste the Instance ID &amp; Access Token from the Stackpost dashboard. If that instance isn't logged in, a <b>QR to scan appears here right after you connect</b>.</p>
+                  </>
+                ) : (
+                  <p className="text-[11px] text-slate-400">Check the box above to accept the disclaimer, then enter your Stackpost keys.</p>
+                )}
+              </>
+            )}
+          </div>
+        )}
+      </div>
+
       {/* Reach-out timelock (463) warning — this number is currently restricted */}
       {timelock.locked && (
         <div className="mb-5 rounded-lg border border-rose-300 bg-rose-50 px-4 py-3">
@@ -3037,7 +3158,7 @@ function UnofficialWhatsAppSettings({
         </div>
       )}
 
-      {(waStatus === "UNLINKED" || waStatus === "ERROR") && (
+      {!spConnected && (waStatus === "UNLINKED" || waStatus === "ERROR") && (
         <button
           type="button"
           onClick={handleStartLinking}
