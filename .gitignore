@@ -78,3 +78,5 @@ master-clients-export.sql
 asd.sql
 master-clients-sql/
 .stackpost-port-backup/
+scripts/request.mjs
+scripts/test-crm.mjs
