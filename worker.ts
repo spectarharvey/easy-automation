@@ -903,168 +903,168 @@ cron.schedule("0 10,22 * * *", async () => {
 // ============================================================================
 // 📊 DAILY STATS CRON JOB (Runs every day at 6:00 PM IST)
 // ============================================================================
-cron.schedule("0 18 * * *", async () => {
-    console.log("\n📊 [6:00 PM] Starting Daily System Stats Cron Job...");
+// cron.schedule("0 18 * * *", async () => {
+//     console.log("\n📊 [6:00 PM] Starting Daily System Stats Cron Job...");
 
-    const todayStart = new Date();
-    todayStart.setHours(0, 0, 0, 0);
+//     const todayStart = new Date();
+//     todayStart.setHours(0, 0, 0, 0);
 
-    try {
-        const clients = await prisma.client.findMany({
-            where: {
-                active: 1,
-                OR: [{ whatsapp_active: true }, { unofficial_wa_active: true }]
-            }
-        });
+//     try {
+//         const clients = await prisma.client.findMany({
+//             where: {
+//                 active: 1,
+//                 OR: [{ whatsapp_active: true }, { unofficial_wa_active: true }]
+//             }
+//         });
 
-        console.log(`Found ${clients.length} active clients with WhatsApp enabled.`);
+//         console.log(`Found ${clients.length} active clients with WhatsApp enabled.`);
 
-        for (const client of clients) {
-            try {
-                const tenant = await prisma.tenant.findUnique({ where: { id: client.id } });
-                if (!tenant) {
-                    console.log(`⚠️ Skipped Client ${client.id}: Tenant settings not found.`);
-                    continue;
-                }
+//         for (const client of clients) {
+//             try {
+//                 const tenant = await prisma.tenant.findUnique({ where: { id: client.id } });
+//                 if (!tenant) {
+//                     console.log(`⚠️ Skipped Client ${client.id}: Tenant settings not found.`);
+//                     continue;
+//                 }
 
-                const ownerPhone = client.cont || tenant.business_phone;
-                if (!ownerPhone) {
-                    console.log(`⚠️ Skipped Client ${client.id}: No owner phone number found.`);
-                    continue;
-                }
+//                 const ownerPhone = client.cont || tenant.business_phone;
+//                 if (!ownerPhone) {
+//                     console.log(`⚠️ Skipped Client ${client.id}: No owner phone number found.`);
+//                     continue;
+//                 }
 
-                const cleaned = String(ownerPhone).replace(/\D/g, "");
-                let formattedOwnerPhone;
-                if (cleaned.length === 10) {
-                    formattedOwnerPhone = `91${cleaned}`;
-                } else if (cleaned.length === 11 && cleaned.startsWith("0")) {
-                    formattedOwnerPhone = `91${cleaned.slice(1)}`;
-                } else if (cleaned.length === 12 && cleaned.startsWith("91")) {
-                    formattedOwnerPhone = cleaned;
-                } else {
-                    console.log(`⚠️ Skipped Client ${client.id}: Unrecognised phone format "${cleaned}"`);
-                    continue;
-                }
+//                 const cleaned = String(ownerPhone).replace(/\D/g, "");
+//                 let formattedOwnerPhone;
+//                 if (cleaned.length === 10) {
+//                     formattedOwnerPhone = `91${cleaned}`;
+//                 } else if (cleaned.length === 11 && cleaned.startsWith("0")) {
+//                     formattedOwnerPhone = `91${cleaned.slice(1)}`;
+//                 } else if (cleaned.length === 12 && cleaned.startsWith("91")) {
+//                     formattedOwnerPhone = cleaned;
+//                 } else {
+//                     console.log(`⚠️ Skipped Client ${client.id}: Unrecognised phone format "${cleaned}"`);
+//                     continue;
+//                 }
 
-                const [autoMessages, campMessages, newClients, newWalkins] = await Promise.all([
-                    prisma.automation_log.count({
-                        where: {
-                            tenant_id: client.id,
-                            created_at: { gte: todayStart },
-                            OR: [
-                                { status: { startsWith: "[O-WA] Sent" } },
-                                { status: { startsWith: "[U-WA] Sent" } }
-                            ]
-                        }
-                    }),
-                    prisma.campaign_log.count({
-                        where: {
-                            tenant_id: client.id,
-                            created_at: { gte: todayStart },
-                            status: "SENT"
-                        }
-                    }),
-                    Promise.resolve(0),
-                    Promise.resolve(0)
-                ]);
+//                 const [autoMessages, campMessages, newClients, newWalkins] = await Promise.all([
+//                     prisma.automation_log.count({
+//                         where: {
+//                             tenant_id: client.id,
+//                             created_at: { gte: todayStart },
+//                             OR: [
+//                                 { status: { startsWith: "[O-WA] Sent" } },
+//                                 { status: { startsWith: "[U-WA] Sent" } }
+//                             ]
+//                         }
+//                     }),
+//                     prisma.campaign_log.count({
+//                         where: {
+//                             tenant_id: client.id,
+//                             created_at: { gte: todayStart },
+//                             status: "SENT"
+//                         }
+//                     }),
+//                     Promise.resolve(0),
+//                     Promise.resolve(0)
+//                 ]);
 
-                const totalWaSent = autoMessages + campMessages;
-                const totalCollection = "N/A";
-                const statsText = `*Daily Stats*\n\nTotal Sent: ${totalWaSent}\nCollection: ${totalCollection}\nNew Clients: ${newClients}\nWalk-ins: ${newWalkins}`;
+//                 const totalWaSent = autoMessages + campMessages;
+//                 const totalCollection = "N/A";
+//                 const statsText = `*Daily Stats*\n\nTotal Sent: ${totalWaSent}\nCollection: ${totalCollection}\nNew Clients: ${newClients}\nWalk-ins: ${newWalkins}`;
 
-                const unofficialReady = client.unofficial_wa_active && tenant.wa_unofficial_status === "CONNECTED";
+//                 const unofficialReady = client.unofficial_wa_active && tenant.wa_unofficial_status === "CONNECTED";
 
-                if (unofficialReady) {
-                    console.log(`📤 Sending Stats to Client ${client.id} via Unofficial WA...`);
-                    const statsSend = await sendUnofficialWA(client.id, formattedOwnerPhone, statsText);
-                    if (statsSend.ok) {
-                        console.log(`✅ Success (Unofficial) for Client ${client.id}`);
-                    } else {
-                        console.error(`❌ Failed (Unofficial) for Client ${client.id}:`, statsSend.result);
-                    }
+//                 if (unofficialReady) {
+//                     console.log(`📤 Sending Stats to Client ${client.id} via Unofficial WA...`);
+//                     const statsSend = await sendUnofficialWA(client.id, formattedOwnerPhone, statsText);
+//                     if (statsSend.ok) {
+//                         console.log(`✅ Success (Unofficial) for Client ${client.id}`);
+//                     } else {
+//                         console.error(`❌ Failed (Unofficial) for Client ${client.id}:`, statsSend.result);
+//                     }
 
-                } else if (client.whatsapp_active) {
-                    const isAocActive = tenant.use_aoc === 1 && tenant.aoc_api_key && tenant.aoc_phone_number;
+//                 } else if (client.whatsapp_active) {
+//                     const isAocActive = tenant.use_aoc === 1 && tenant.aoc_api_key && tenant.aoc_phone_number;
 
-                    if (isAocActive) {
-                        const payload = {
-                            from: `+${tenant.aoc_phone_number!.replace(/\D/g, "")}`,
-                            campaignName: "daily_stats_cron",
-                            to: `+${formattedOwnerPhone}`,
-                            templateName: "stats",
-                            type: "template",
-                            language: { code: "en" },
-                            components: {
-                                body: {
-                                    params: [String(totalWaSent), String(totalCollection), String(newClients), String(newWalkins)]
-                                }
-                            }
-                        };
-                        console.log(`📤 Sending Stats to Client ${client.id} via AOC...`);
-                        const res = await fetch("https://api.aoc-portal.com/v1/whatsapp", {
-                            method: "POST",
-                            headers: { apikey: tenant.aoc_api_key as string, "Content-Type": "application/json" },
-                            body: JSON.stringify(payload)
-                        });
-                        const json = await res.json().catch(() => ({}));
-                        if (res.ok && !json.error) {
-                            console.log(`✅ Success (AOC) for Client ${client.id}`);
-                        } else {
-                            console.error(`❌ Failed (AOC) for Client ${client.id}:`, json.message || json.error);
-                        }
+//                     if (isAocActive) {
+//                         const payload = {
+//                             from: `+${tenant.aoc_phone_number!.replace(/\D/g, "")}`,
+//                             campaignName: "daily_stats_cron",
+//                             to: `+${formattedOwnerPhone}`,
+//                             templateName: "stats",
+//                             type: "template",
+//                             language: { code: "en" },
+//                             components: {
+//                                 body: {
+//                                     params: [String(totalWaSent), String(totalCollection), String(newClients), String(newWalkins)]
+//                                 }
+//                             }
+//                         };
+//                         console.log(`📤 Sending Stats to Client ${client.id} via AOC...`);
+//                         const res = await fetch("https://api.aoc-portal.com/v1/whatsapp", {
+//                             method: "POST",
+//                             headers: { apikey: tenant.aoc_api_key as string, "Content-Type": "application/json" },
+//                             body: JSON.stringify(payload)
+//                         });
+//                         const json = await res.json().catch(() => ({}));
+//                         if (res.ok && !json.error) {
+//                             console.log(`✅ Success (AOC) for Client ${client.id}`);
+//                         } else {
+//                             console.error(`❌ Failed (AOC) for Client ${client.id}:`, json.message || json.error);
+//                         }
 
-                    } else if (tenant.meta_token && tenant.phone_number_id) {
-                        const payload = {
-                            messaging_product: "whatsapp",
-                            to: formattedOwnerPhone,
-                            type: "template",
-                            template: {
-                                name: "stats",
-                                language: { code: "en" },
-                                components: [{
-                                    type: "body",
-                                    parameters: [
-                                        { type: "text", text: String(totalWaSent) },
-                                        { type: "text", text: String(totalCollection) },
-                                        { type: "text", text: String(newClients) },
-                                        { type: "text", text: String(newWalkins) }
-                                    ]
-                                }]
-                            }
-                        };
-                        console.log(`📤 Sending Stats to Client ${client.id} via Meta...`);
-                        const res = await fetch(`https://graph.facebook.com/v18.0/${tenant.phone_number_id}/messages`, {
-                            method: "POST",
-                            headers: { Authorization: `Bearer ${tenant.meta_token}`, "Content-Type": "application/json" },
-                            body: JSON.stringify(payload)
-                        });
-                        const json = await res.json().catch(() => ({}));
-                        if (!json.error) {
-                            console.log(`✅ Success (Meta) for Client ${client.id}`);
-                        } else {
-                            console.error(`❌ Failed (Meta) for Client ${client.id}:`, json.error?.message || "Unknown error");
-                        }
+//                     } else if (tenant.meta_token && tenant.phone_number_id) {
+//                         const payload = {
+//                             messaging_product: "whatsapp",
+//                             to: formattedOwnerPhone,
+//                             type: "template",
+//                             template: {
+//                                 name: "stats",
+//                                 language: { code: "en" },
+//                                 components: [{
+//                                     type: "body",
+//                                     parameters: [
+//                                         { type: "text", text: String(totalWaSent) },
+//                                         { type: "text", text: String(totalCollection) },
+//                                         { type: "text", text: String(newClients) },
+//                                         { type: "text", text: String(newWalkins) }
+//                                     ]
+//                                 }]
+//                             }
+//                         };
+//                         console.log(`📤 Sending Stats to Client ${client.id} via Meta...`);
+//                         const res = await fetch(`https://graph.facebook.com/v18.0/${tenant.phone_number_id}/messages`, {
+//                             method: "POST",
+//                             headers: { Authorization: `Bearer ${tenant.meta_token}`, "Content-Type": "application/json" },
+//                             body: JSON.stringify(payload)
+//                         });
+//                         const json = await res.json().catch(() => ({}));
+//                         if (!json.error) {
+//                             console.log(`✅ Success (Meta) for Client ${client.id}`);
+//                         } else {
+//                             console.error(`❌ Failed (Meta) for Client ${client.id}:`, json.error?.message || "Unknown error");
+//                         }
 
-                    } else {
-                        console.log(`⚠️ Skipped Client ${client.id}: Missing Meta or AOC credentials.`);
-                    }
-                }
+//                     } else {
+//                         console.log(`⚠️ Skipped Client ${client.id}: Missing Meta or AOC credentials.`);
+//                     }
+//                 }
 
-            } catch (innerError) {
-                console.error(`❌ Crash while processing Client ${client.id}:`, innerError);
-            } finally {
-                await new Promise(resolve => setTimeout(resolve, 500));
-            }
-        }
+//             } catch (innerError) {
+//                 console.error(`❌ Crash while processing Client ${client.id}:`, innerError);
+//             } finally {
+//                 await new Promise(resolve => setTimeout(resolve, 500));
+//             }
+//         }
 
-        console.log("🏁 Daily Stats Cron Job Finished!");
+//         console.log("🏁 Daily Stats Cron Job Finished!");
 
-    } catch (error) {
-        console.error("❌ Fatal Error in Daily Stats Cron:", error);
-    }
-}, {
-    timezone: "Asia/Kolkata"
-});
+//     } catch (error) {
+//         console.error("❌ Fatal Error in Daily Stats Cron:", error);
+//     }
+// }, {
+//     timezone: "Asia/Kolkata"
+// });
 
 // ============================================================================
 // 3. CAMPAIGN WORKER: PROCESSES DELAYED / SCHEDULED CAMPAIGNS
