@@ -1,12 +1,23 @@
 /** @type {import('next').NextConfig} */
 const nextConfig = {
-  // Disables Rust compiler to protect your RAM
-  swcMinify: false,
+  // SWC (Rust) minifier — uses FAR less build memory than the JS Terser fallback.
+  // (swcMinify:false forced Terser, which is what ballooned the build to ~20GB.)
+  swcMinify: true,
   eslint: { ignoreDuringBuilds: true },
   typescript: { ignoreBuildErrors: true },
   productionBrowserSourceMaps: false,
 
+  // The "Collecting build traces" step (@vercel/nft) hashes files and hits the
+  // flaky webpack null-hash crash AFTER compilation already succeeded. Traces are
+  // only needed for `output: 'standalone'` deployments; this app uses `next start`,
+  // so disabling tracing removes that whole crash point with no runtime downside.
+  outputFileTracing: false,
+
   experimental: {
+    // Barrel-optimize heavy icon/emoji libs so webpack only pulls the icons
+    // actually used, instead of the whole 1000+ set for each of the 29 importers.
+    // This dramatically shrinks the module graph (and build memory).
+    optimizePackageImports: ["lucide-react", "emoji-picker-react", "@radix-ui/react-icons"],
     // Required so Next.js doesn't crash when loading your background queue
     serverComponentsExternalPackages: ["bullmq", "ioredis"],
     cpus: 1,
